@@ -496,3 +496,57 @@ def test_kimi_s_capture_builder_takes_rows():
         KimiAiterMLAGDNMetadataBuilder.build_for_cudagraph_capture
     ).parameters
     assert {"rows", "max_q_len"} <= params.keys()
+
+
+@pytest.mark.parametrize("mono", [False, True])
+def test_minimax_keeps_the_whole_verify_uniform_only_where_mono_is_configured(mono):
+    """Rows by request for every decode under `decode_rows_by_capacity`,
+    except the full verify length's where the model's mono decode is
+    configured: that recording runs only whole requests, the layout mono
+    reads. The answer follows the recording's key, capture and replay alike."""
+    from atom.model_ops.attentions.aiter_attention import (
+        AiterAttentionMetadataBuilder,
+    )
+
+    lays = AiterAttentionMetadataBuilder._lays_rows_by_request
+    builder = SimpleNamespace(
+        decode_rows_by_capacity=lambda: True,
+        _full_verify_uniform=mono,
+        model_runner=SimpleNamespace(forward_vars={"max_qlen": FULL_Q}),
+    )
+    for requests in (1, 2, 4, 64):
+        # The whole verify: every request its full span.
+        assert lays(builder, requests, requests * FULL_Q) is (not mono)
+        # A request a row (the single-token tier), and everything between.
+        assert lays(builder, requests, requests) is True
+        assert lays(builder, requests, requests * FULL_Q - 1) is True
+    # Not laid out by rows at all without the capacity path.
+    off = SimpleNamespace(decode_rows_by_capacity=lambda: False)
+    assert lays(off, 2, 2 * FULL_Q) is False and lays(off, 2, 9) is False
+
+
+def test_minimax_reads_mono_s_verdict_off_the_model_once():
+    """At construction, like the dense-metadata reader: a model that says
+    nothing lays every decode out by rows."""
+    import inspect
+
+    from atom.model_ops.attentions.aiter_attention import (
+        AiterAttentionMetadataBuilder,
+    )
+
+    init = inspect.getsource(AiterAttentionMetadataBuilder.__init__)
+    assert '"mono_decode_configured", False' in init
+    assert init.count("self._full_verify_uniform = ") == 1
+
+
+def test_minimax_s_capture_builder_takes_rows():
+    import inspect
+
+    from atom.model_ops.attentions.aiter_attention import (
+        AiterAttentionMetadataBuilder,
+    )
+
+    params = inspect.signature(
+        AiterAttentionMetadataBuilder.build_for_cudagraph_capture
+    ).parameters
+    assert {"rows", "max_q_len"} <= params.keys()

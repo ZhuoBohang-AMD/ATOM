@@ -281,13 +281,67 @@ def test_fixed_dspark_is_not_refused(native):
     assert dispatch._config_refusal(cfg) is None
 
 
-@pytest.mark.parametrize("mode", ["confidence_schedule", "ragged"])
-def test_ragged_dspark_is_refused(native, mode):
-    spec = SimpleNamespace(use_dspark=lambda: True)
-    dspark = SimpleNamespace(confidence_schedule=False, ragged=False)
-    setattr(dspark, mode, True)
+@pytest.mark.parametrize(
+    "schedule, ragged, verify_q",
+    [(False, False, None), (True, False, 8), (True, True, 8), (False, True, 8)],
+)
+def test_a_confidence_schedule_is_served_at_the_whole_verify_only(
+    native, schedule, ragged, verify_q
+):
+    """No DSpark mode is refused; under a schedule mono serves one query
+    length, the whole verify's."""
+    spec = SimpleNamespace(use_dspark=lambda: True, num_speculative_tokens=7)
+    dspark = SimpleNamespace(confidence_schedule=schedule, ragged=ragged)
     cfg = _atom_config(speculative_config=spec, dspark=dspark)
-    assert dispatch._config_refusal(cfg) == "DSpark confidence schedule / ragged"
+    assert dispatch._config_refusal(cfg) is None
+    assert dispatch._scheduled_verify_length(cfg) == verify_q
+
+
+def test_dspark_without_its_config_is_refused(native):
+    spec = SimpleNamespace(use_dspark=lambda: True, num_speculative_tokens=7)
+    cfg = _atom_config(speculative_config=spec, dspark=None)
+    assert dispatch._config_refusal(cfg) == "DSpark without its config"
+    assert dispatch._scheduled_verify_length(cfg) is None
+    assert dispatch._scheduled_verify_length(_atom_config()) is None
+
+
+def test_a_scheduled_verify_s_shortened_steps_take_the_original_path(monkeypatch):
+    """A step that cuts a request short is laid out by request rows (ragged)
+    or runs a shorter uniform query (a query bucket): neither is served, and
+    rows by request never are."""
+
+    def supports(q, reqs, verify_q=8, **decode):
+        slots = torch.zeros(q * reqs, dtype=torch.int64)
+        md = _forward_context(
+            _decode_md(rows=reqs, slots=slots, max_query_len=q, **decode)
+        )
+        mono = _mono(monkeypatch, md)
+        mono._verify_q = verify_q
+        return mono.supports(*_step(q * reqs), None, None)
+
+    # `MONO_MAX_ROWS` holds one request's whole verify.
+    assert supports(8, 1)
+    assert not supports(4, 2) and not supports(1, 8) and not supports(2, 4)
+    # The fixed-length deployment keeps every length.
+    assert supports(4, 2, verify_q=None) and supports(1, 8, verify_q=None)
+    by_rows = {"cu_seqlens_q": torch.tensor([0, 5, 8], dtype=torch.int32)}
+    assert not supports(8, 1, **by_rows)
+    assert not supports(8, 1, verify_q=None, **by_rows)
+
+
+def test_the_configured_verdict_is_fixed_at_construction(native, monkeypatch):
+    """`configured` is what the attention builder lays the whole verify out
+    by: the deployment's verdict, not the runner's later fate."""
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "1")
+    lm = SimpleNamespace(model=SimpleNamespace(aux_hidden_state_layers=()))
+    mono = dispatch.MonoDecode(lm, _atom_config())
+    assert mono.configured and mono._verify_q is None
+    mono._mono.enabled = False  # a runner that could not be created
+    assert mono.configured
+    refused = dispatch.MonoDecode(lm, _atom_config(kv_cache_dtype="bf16"))
+    assert not refused.configured
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
+    assert not dispatch.MonoDecode(lm, _atom_config()).configured
 
 
 @pytest.mark.parametrize(

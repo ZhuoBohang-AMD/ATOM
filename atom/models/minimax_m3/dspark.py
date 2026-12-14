@@ -100,6 +100,7 @@ from atom.models.dspark_draft import (
     DSparkDraftModel,
     DSparkGQADecoderLayer,
     KVCacheBinding,
+    VocabShard,
     concat_row_shards,
     draft_quant_config,
     linear_out,
@@ -627,6 +628,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
     # Per-row MHA decode; its tables are built in `build_block_metadata` (with
     # a sliding window) or `prepare_paged_block`.
     block_attention_is_mla = False
+    # The block is drawn from, and publishes, a real q where `draft_sampling`
+    # is bound (`_head_and_sample_q`).
+    supports_lossless_draft = True
 
     weights_mapping: ClassVar[dict[str, str]] = {
         "language_model.model.dspark.": "",
@@ -1069,16 +1073,20 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         return confidence_head is not None and bool(dspark_config.confidence_schedule)
 
     def _sharded_markov_sample(self) -> bool:
-        """Whether the block is sampled off this rank's vocab shard: the ranks
-        exchange each position's ``(max, id)`` instead of all-gathering the
-        ``[B * T, V]`` logits, and each reads ``1/tp`` of ``W2`` per position
-        (see ``DeepseekV41DSpark._sharded_markov_sample``). Not with the
-        confidence head on, which reads each position's ``W1[prev]`` row: that
-        block keeps the all-gathered path."""
+        """Whether the greedy block is sampled off this rank's vocab shard: the
+        ranks exchange each position's ``(max, id)`` instead of all-gathering
+        the ``[B * T, V]`` logits, and each reads ``1/tp`` of ``W2`` per
+        position (see ``DeepseekV41DSpark._sharded_markov_sample``). Not with
+        the confidence head on, which reads each position's ``W1[prev]`` row:
+        that block keeps the all-gathered path."""
+        return not self.emit_confidence and self._sharded_head()
+
+    def _sharded_head(self) -> bool:
+        """Whether a block sampler may be handed this rank's slice of the LM
+        head rather than the all-gathered logits."""
         head, markov = self.lm_head, self.markov_head
         return (
             head is not None
-            and not self.emit_confidence
             and head.tp_size > 1
             and head.bias is None
             # `_head_and_sample_sharded` multiplies the raw shard, so the head
@@ -1119,7 +1127,40 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         )
         return out_ids, None
 
-    def head_and_sample(self, hidden, anchor_ids, num_draft):
+    def _head_and_sample_q(self, hidden, anchor_ids, num_draft):
+        """The lossless block: each x_k drawn from, and its q published to,
+        the bound `draft_sampling` (`DSparkMarkovHead.sample_block`), for the
+        probability-ratio verify. Where the LM head may stay sharded
+        (`_sharded_head`) it does, as V4.1's: the ranks store and draw what the
+        whole vocab would (`dspark_markov_sample_tp`). The sampled op hands
+        back ids only, so the confidence head's ``W1[x_{k-1}]`` rows -- the
+        anchor's, then the drafts' before each position -- are gathered after
+        it, which is also why the confidence head does not keep this block
+        from the shard."""
+        bs = anchor_ids.shape[0]
+        head, markov = self.lm_head, self.markov_head
+        shard = None
+        if self._sharded_head():
+            base_logits = tgemm.mm(hidden, head.weight).view(bs, num_draft, -1)
+            shard = VocabShard(
+                head.vocab_start_idx, get_tp_group(), envs.ATOM_USE_CUSTOM_ALL_GATHER
+            )
+        else:
+            base_logits = head(hidden).view(bs, num_draft, -1)
+        out_ids = markov.sample_block(
+            base_logits, anchor_ids, self.draft_sampling, shard
+        )
+        confidence = None
+        if self.emit_confidence:
+            prev_ids = torch.cat([anchor_ids[:, None], out_ids[:, :-1]], dim=1)
+            confidence = self.confidence_head(
+                hidden.view(bs, num_draft, -1), markov.markov_w1(prev_ids)
+            )
+        return out_ids, confidence
+
+    def head_and_sample(self, hidden, anchor_ids, num_draft, *, greedy=False):
+        if self.draft_sampling is not None and not greedy:
+            return self._head_and_sample_q(hidden, anchor_ids, num_draft)
         if self._sharded_markov_sample():
             return self._head_and_sample_sharded(hidden, anchor_ids, num_draft)
         bs = anchor_ids.shape[0]

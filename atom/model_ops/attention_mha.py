@@ -1737,7 +1737,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
 
     def decode_reads_ragged_queries(self, max_qlen: int) -> bool:
         """No: the sparse decode (top-k and attention) takes one
-        ``max_query_len`` for every sequence."""
+        ``max_query_len`` for every sequence -- unless the builder lays the step's
+        rows out by request (`MiniMaxM3SparseDecodeMetadata.cu_seqlens_q`), which
+        `AiterAttentionMetadataBuilder.decode_rows_by_capacity` decides for the
+        whole model and so asks no layer."""
         return False
 
     def _sparse_metadata(self, fwd_ctx: ForwardContext):
@@ -2174,7 +2177,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         quantized_output=None,
         output_scale=None,
     ):
-        from atom.model_ops.minimax_m3.index_topk import minimax_m3_index_topk_decode
+        from atom.model_ops.minimax_m3.index_topk import (
+            minimax_m3_index_topk,
+            minimax_m3_index_topk_decode,
+        )
         from atom.model_ops.minimax_m3.sparse_attn import (
             minimax_m3_sparse_attn_decode_asm,
         )
@@ -2184,9 +2190,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         decode_md = sparse_metadata.decode
         assert decode_md is not None, "sparse decode metadata missing"
         max_query_len = getattr(decode_md, "max_query_len", 1)
+        ragged = getattr(decode_md, "cu_seqlens_q", None) is not None
 
         topk_key = self._topk_cache_key(
-            "decode",
+            "decode_ragged" if ragged else "decode",
             index_q,
             decode_md.block_table,
             decode_md.seq_lens,
@@ -2194,8 +2201,17 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             sparse_metadata.max_seq_len,
         )
         # after the cache key: skip-index layers hold only the full shape. Every index
-        # cache runs the rows the decode metadata covers (`finish_decode`).
-        rows = decode_md.seq_lens.shape[0] * max_query_len
+        # cache runs the rows the decode metadata covers (`finish_decode`); ragged, the
+        # rows its emitted selection holds.
+        if ragged:
+            assert self.kv_cache_dtype not in FP4_CACHE_DTYPES, self.kv_cache_dtype
+            assert (
+                self.index_cache_dtype not in FP4_CACHE_DTYPES
+            ), self.index_cache_dtype
+            assert self.indexer_cp_group is None, "indexer CP has no ragged decode"
+            rows = decode_md.emit_out[1].shape[0] // self.num_kv_heads
+        else:
+            rows = decode_md.seq_lens.shape[0] * max_query_len
         assert rows <= q.shape[0], (rows, q.shape)
         cached_topk = self._load_cached_topk(sparse_metadata, topk_key)
         fused_scores = None
@@ -2204,7 +2220,28 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             if index_q is None:
                 raise RuntimeError("MiniMax-M3 index cache miss on a skip-index layer")
             index_q = index_q[:rows]
-            if self._fused_index_select(rows, sparse_metadata):
+            if ragged:
+                selected = minimax_m3_index_topk(
+                    index_q,
+                    self.index_cache,
+                    decode_md.block_table,
+                    decode_md.cu_seqlens_q,
+                    decode_md.seq_lens,
+                    decode_md.prefix_lens,
+                    max_query_len,
+                    sparse_metadata.max_seq_len,
+                    self.topk,
+                    self.init_blocks,
+                    self.local_blocks,
+                    self.num_kv_heads,
+                    self.scale,
+                    emit_sparse_block_table=True,
+                    n_valid_column_per_row=sparse_metadata.n_valid_column_per_row,
+                    emit_out=decode_md.emit_out,
+                    decode_rows=True,
+                    **self._select_page_kwargs,
+                )
+            elif self._fused_index_select(rows, sparse_metadata):
                 # scorer only: the attention below selects the top-16 itself,
                 # unless aiter's fused four-GPU scorer + top-16 takes the step
                 from atom.model_ops.minimax_m3.index_topk import (
