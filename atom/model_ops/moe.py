@@ -2613,6 +2613,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 # writes the output in the model dtype, not x's.
                 a1_scale = x_scale
                 moe_extra_args["dtype"] = self.moe.in_dtype
+            if scheduled_tokens_gpu is not None:
+                # aiter's FLAT and EMSORT one-stage MXFP4 kernels (its tuned
+                # rows for small token counts) route in the kernel from the raw
+                # ids; the FLAT ones read the rows past num_local_tokens too,
+                # where a pad row's -1 faults. Expert 0 under the pad row's zero
+                # weights adds nothing, and a sorting route drops the row by count.
+                topk_ids = topk_ids.clamp(min=0)
             return fused_moe(
                 x,
                 layer.w13_weight,

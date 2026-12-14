@@ -27,7 +27,7 @@ from atom.model_engine.sequence import (
     SequenceStatus,
 )
 from atom.sampling_params import SamplingParams
-from atom.utils.forward_context import request_bucket
+from atom.utils.forward_context import uniform_bucket
 
 
 def scheduler_cases(runner, tokenizer):
@@ -233,7 +233,7 @@ def main():
         events = scheduler_cases(runner, tokenizer)
         shapes = sorted(runner.req_graph.keys()) if args.graph else []
         if args.graph:
-            # ReqGraph keys encode (batch size, draft tokens), as capture/replay do.
+            # ReqGraph keys encode (batch size, rows), as capture/replay do.
             # One whole-forward graph per declared shape, and nothing per
             # layer: the target is a single replay now. A shape that failed to
             # capture would be missing here, and a decode step that reached for
@@ -243,7 +243,7 @@ def main():
                 runner.drafter.mtp_k + 1 if hasattr(runner, "drafter") else 1
             )
             assert shapes == sorted(
-                request_bucket(bs, q) for q in buckets for bs in capture_sizes
+                uniform_bucket(bs, q) for q in buckets for bs in capture_sizes
             ), f"captured {shapes}, declared {capture_sizes} x {buckets}"
         report = {
             "graph": args.graph,

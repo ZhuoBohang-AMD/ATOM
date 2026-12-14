@@ -937,8 +937,13 @@ class ScheduledBatchOutput:
         logprobs=None,
         dspark_ell: np.ndarray | None = None,
         constraint_errors: dict[int, str] | None = None,
+        verify_tokens: tuple[int, int] | None = None,
     ):
         self.req_ids = req_ids
+        # (tokens, requests) of the forward that returned this, when it scored
+        # drafts: what it forwarded to verify them, and for how many requests.
+        # This forward's own, also where the token ids are a step late.
+        self.verify_tokens = verify_tokens
         self.constraint_errors = constraint_errors or {}
         self.token_ids = token_ids
         self.draft_token_ids = self._copy_array_view(draft_token_ids)
@@ -5896,6 +5901,9 @@ class Scheduler:
                     seq.multimodal_cache_ready = True
         num_prefill = int(getattr(batch, "total_seqs_num_prefill", 0))
         prefill_ids = set(batch.req_ids[:num_prefill]) if num_prefill else set()
+        verify_tokens = getattr(fwd_output, "verify_tokens", None)
+        if verify_tokens is not None:
+            self.engine_stats.update_verify(*verify_tokens)
         # `seqs` is the batch just run (empty for a DP dummy); `batch` may be None.
         ran_ids = {seq.id for seq in seqs}
         if self._connector_flag("is_offload") and num_prefill:

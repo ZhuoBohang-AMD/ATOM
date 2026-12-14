@@ -445,6 +445,7 @@ def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch):
     calls = []
     builder = object.__new__(cls)
     builder.__dict__.update(
+        model_runner=SimpleNamespace(dspark_decode_rows=None),
         is_sparse=True,
         block_ratio=1,
         _attach_selection=lambda md: None,
@@ -463,6 +464,10 @@ def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch):
     # Three requests verify 4 tokens each in a graph captured for 4 requests.
     builder.finish_decode(batch, md, 4, 16, 4)
     assert calls == [(12, 16)]
+    # A ragged step replays a graph recorded over its rows, not q a request.
+    builder.model_runner.dspark_decode_rows = 13
+    builder.finish_decode(batch, md, 4, 13, 4)
+    assert calls[-1] == (12, 13)
 
 
 def test_non_dcp_plans_keep_their_whole_work_indptr(runtime):

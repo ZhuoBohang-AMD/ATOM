@@ -201,6 +201,24 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         rank answers alike, and `ForwardMode.decide` agrees it across DP."""
         return False
 
+    def decode_rows_by_capacity(self) -> bool:
+        """Whether a FULL decode graph of ``running_bs`` requests recorded
+        over ``rows`` rows may replay any ragged step whose tokens fit them
+        (`ragged_graph_rows`), its requests' lengths read off the device.
+        Only where every kernel the recording holds reads a request's rows off
+        `cu_seqlens_q` or the batch ids, bounds a request by the recording's
+        ``max_seqlen_q`` (`tier_query_bound`), and needs no ``rows`` a
+        multiple of ``running_bs``; and where `build_for_cudagraph_capture`
+        takes ``rows``."""
+        return False
+
+    def supports_device_alloc(self) -> bool:
+        """Whether a ragged decode step's rows may be split among its requests
+        on the device after the host published them (DSpark ``device_alloc``):
+        the builder rewrites every per-row and per-request buffer it staged,
+        before the GPU work reading them (`finish_decode`)."""
+        return False
+
     def consumes_device_verdict(self, batch: ScheduledBatch, max_seqlen_q: int) -> bool:
         """True when this step's metadata advances from the previous verify's
         verdict on the device, not from its host-side status (the rejected /
@@ -1094,17 +1112,20 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             attn_metadata, scheduled_bs, decode_ubatch_slices, max_seqlen_q
         )
 
-    def publish_capture_layout(self, bs: int, max_seqlen_q: int) -> None:
+    def publish_capture_layout(
+        self, bs: int, max_seqlen_q: int, rows: int | None = None
+    ) -> None:
         """Publish the decode a capture records over into the step's decode
-        rows: ``bs`` requests of ``max_seqlen_q`` tokens, each reading one key
-        in block 0's first slot and writing none. The capture's eager warmup
+        rows: ``bs`` requests of ``max_seqlen_q`` tokens -- of ``rows`` tokens
+        in all where given, a ragged recording's -- each reading one key in
+        block 0's first slot and writing none. The capture's eager warmup
         reads defined values -- not what the step before it left, which a
         prefill's are -- and a TBO bucket's micro-batches slice them as a
         replay's (`capture_ubatch_decode`). A builder adds its own rows to
         `super()`'s counts (`_capture_layout_counts`)."""
         self._check_metadata_writable("decode_metadata")
         group = self.model_runner.h2d_groups["decode_metadata"]
-        group.set_counts(self._capture_layout_counts(bs, max_seqlen_q))
+        group.set_counts(self._capture_layout_counts(bs, max_seqlen_q, rows))
         var = self.model_runner.forward_vars
         block_table_state(var["block_tables"]).prepare(
             np.zeros((bs, self.block_table_cols), dtype=np.int32)
@@ -1113,10 +1134,12 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         group.publish()
         var["kv_indices"].gpu[:bs].zero_()
 
-    def _capture_layout_counts(self, bs: int, max_seqlen_q: int) -> dict[str, int]:
+    def _capture_layout_counts(
+        self, bs: int, max_seqlen_q: int, rows: int | None = None
+    ) -> dict[str, int]:
         """`publish_capture_layout`'s host rows, written; their counts."""
         var = self.model_runner.forward_vars
-        tokens = bs * max_seqlen_q
+        tokens = bs * max_seqlen_q if rows is None else rows
         var["context_lens"].np[:bs] = 1
         var["kv_indptr"].np[: bs + 1] = np.arange(bs + 1, dtype=np.int32)
         var["slot_mapping"].np[:tokens] = PAD_SLOT_ID

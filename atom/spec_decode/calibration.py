@@ -68,7 +68,14 @@ def calibration_identity(config, device):
     return identity
 
 
-def validate_calibration(profile, identity, *, width, max_batch):
+def validate_calibration(profile, identity, *, width, max_batch, monotone=True):
+    """``sps_by_requests``, where a profile has it, is ``sps_table`` per number
+    of requests in the step (row R, then tokens), and is what gets loaded.
+
+    ``monotone``: whether the scheduler stops at the first admitted token that
+    does not pay, which only finds the best length over a table that never
+    rises. Its search over every length takes a table as measured.
+    """
     if profile.get("version") != 1 or profile.get("identity") != identity:
         raise ValueError(
             "DSpark calibration does not match this model/hardware/runtime"
@@ -80,15 +87,25 @@ def validate_calibration(profile, identity, *, width, max_batch):
     temperatures, sps = profile.get("sts_temperatures", []), profile.get(
         "sps_table", []
     )
-    if len(temperatures) != width or len(sps) <= max_batch * (width + 1):
+    by_requests = profile.get("sps_by_requests")
+    tables = [sps] if by_requests is None else [sps, *by_requests]
+    if (
+        len(temperatures) != width
+        or (by_requests is not None and len(by_requests) <= max_batch)
+        or any(len(table) <= max_batch * (width + 1) for table in tables)
+    ):
         raise ValueError("DSpark calibration table is incomplete")
     if any(
         type(x) not in (int, float) or not math.isfinite(x) or x <= 0
-        for x in (*temperatures, *sps)
+        for values in (temperatures, *tables)
+        for x in values
     ):
         raise ValueError("DSpark calibration values must be finite and positive")
-    if any(b > a for a, b in pairwise(sps)):
-        raise ValueError("DSpark SPS must be monotone non-increasing")
+    if monotone and any(b > a for table in tables for a, b in pairwise(table)):
+        raise ValueError(
+            "DSpark SPS must be monotone non-increasing unless "
+            "scheduler_search is global"
+        )
 
 
 def load_calibration(config, device):
@@ -99,8 +116,10 @@ def load_calibration(config, device):
         calibration_identity(config, device),
         width=config.speculative_config.num_speculative_tokens,
         max_batch=config.max_num_seqs,
+        monotone=config.dspark.scheduler_search != "global",
     )
+    table = profile.get("sps_by_requests", profile["sps_table"])
     return (
-        torch.tensor(profile["sps_table"], dtype=torch.float32, device=device),
+        torch.tensor(table, dtype=torch.float32, device=device),
         torch.tensor(profile["sts_temperatures"], dtype=torch.float32, device=device),
     )

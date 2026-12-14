@@ -37,6 +37,19 @@ def decode_positions(
     return out
 
 
+def span_head_context_lens(
+    context_lens: np.ndarray, lengths: np.ndarray, full_q: int
+) -> np.ndarray:
+    """``context_lens`` ending at the last token a decode step forwards.
+
+    The scheduler reserves every decode row a ``full_q``-token draft span and
+    counts all of it into ``context_lens``. A DSpark step that verifies fewer
+    forwards the span's HEAD (the anchor and the first drafts); the dropped
+    tail is re-drafted next step. Ending the context at the reservation instead
+    would place every forwarded token ``full_q - length`` past its position."""
+    return context_lens - (full_q - np.asarray(lengths, dtype=context_lens.dtype))
+
+
 def mrope_decode_positions(
     req_ids, context_lens, lengths, deltas: dict, out: np.ndarray
 ) -> None:
@@ -57,6 +70,21 @@ def mrope_decode_positions(
         )
         positions = positions + np.repeat(request_deltas, lengths)
     out[:, : len(positions)] = positions
+
+
+def capture_query_lengths(running_bs: int, rows: int) -> np.ndarray:
+    """The query lengths a decode capture of ``running_bs`` requests over
+    ``rows`` rows lays out: as even as they come, the longer first, so a
+    multiple of ``running_bs`` lays out the uniform decode. A recording that
+    reads its requests' rows off the device (`AttentionMetadataBuilder.
+    decode_rows_by_capacity`) holds the same graph for any lengths summing to
+    ``rows``."""
+    base, longer = divmod(int(rows), int(running_bs))
+    if base < 1:
+        raise ValueError(f"{rows} rows cannot hold {running_bs} requests")
+    lengths = np.full(running_bs, base, dtype=np.int32)
+    lengths[:longer] += 1
+    return lengths
 
 
 def query_is_uniform(lengths: np.ndarray, max_seqlen_q: int) -> bool:

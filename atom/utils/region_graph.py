@@ -622,8 +622,8 @@ class TokenGraph:
 
 class ReqGraph(TokenGraph):
     """A forward recorded once per request bucket, the ``key`` its caller
-    names (`request_bucket`): the step's request count and the draft tokens
-    each verifies.
+    names (`request_bucket`): the step's request count and the rows its
+    forward runs.
 
     A request bucket fixes what a token bucket leaves to the host -- the
     requests and their rows -- so a region declared as a token graph's break

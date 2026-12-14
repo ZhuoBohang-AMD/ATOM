@@ -125,6 +125,7 @@ from .token_layout.decode import (
     decode_positions,
     query_is_uniform,
     ragged_decode_refusal,
+    span_head_context_lens,
 )
 from .token_layout.prefill import PrefillBatch
 from .token_layout.slots import slot_mapping
@@ -3623,14 +3624,17 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         var = self.model_runner.forward_vars
         context_lens = np.asarray(batch.context_lens, dtype=np.int32)
         block_tables = batch.block_tables
-        if max_seqlen_q > 1:
+        _, lengths, cu_seqlens_q = self.decode_spans(batch)
+        full_q = batch.num_spec_step + 1
+        # A DSpark step shrunk to one token is still a verify step.
+        if max_seqlen_q > 1 or full_q > max_seqlen_q:
             # Already in current batch order (prepare_input_ids).
             context_lens = self.model_runner.tokenID_processor.verify_ctx_lens(
                 context_lens
             )
+            context_lens = span_head_context_lens(context_lens, lengths, full_q)
             num_blocks = cdiv(context_lens, self.model_runner.block_size)
             block_tables = [bt[:n] for bt, n in zip(block_tables, num_blocks)]
-        _, lengths, cu_seqlens_q = self.decode_spans(batch)
         positions = decode_positions(context_lens, lengths, cu_seqlens_q)
 
         # Before the slots, not after: `slot_mapping` reads this packed table.
@@ -3894,9 +3898,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             # the next page is unmapped (gfx1250 FlyDSL PS1, LLM-Booster #287).
             # The target itself runs padded q/o, and the kernel is
             # work_indptr-driven, so its padded rows are simply left unplanned.
-            # The template's row window reads the width the graph captured.
+            # The template's row window reads the width the graph captured: a
+            # ragged recording's rows, else q rows a request.
+            graph_tokens = (
+                running_tokens
+                if getattr(self.model_runner, "dspark_decode_rows", None) is not None
+                else running_bs * max_seqlen_q
+            )
             ctx_mla_ps_sparse = self._set_mla_persistent_worker_buffers_sparse_mtp(
-                scheduled_tokens, running_bs * max_seqlen_q
+                scheduled_tokens, graph_tokens
             )
         else:
             # DCP + MTP (max_q_len>1) needs the round-robin global-position causal
@@ -3960,13 +3970,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             *(name for name in _UBATCH_INDEX_TOKEN_ROWS if name in var),
         )
 
-    def _capture_layout_counts(self, bs: int, max_seqlen_q: int) -> dict[str, int]:
+    def _capture_layout_counts(
+        self, bs: int, max_seqlen_q: int, rows: int | None = None
+    ) -> dict[str, int]:
         # One key a request is a whole page with a one-token last page: the
         # split-KV asm kernel takes `page_count - (tail_len != 0)` full pages,
         # which an empty request underflows into a loop that never exits.
-        counts = super()._capture_layout_counts(bs, max_seqlen_q)
+        counts = super()._capture_layout_counts(bs, max_seqlen_q, rows)
         var = self.model_runner.forward_vars
-        tokens = bs * max_seqlen_q
+        tokens = bs * max_seqlen_q if rows is None else rows
         var["kv_last_page_lens"].np[:bs] = 1
         counts["kv_last_page_lens"] = bs
         if self.is_sparse:
@@ -4017,27 +4029,41 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             and self.block_size == 1
         )
 
-    def publish_capture_layout(self, bs: int, max_seqlen_q: int) -> None:
-        super().publish_capture_layout(bs, max_seqlen_q)
+    def publish_capture_layout(
+        self, bs: int, max_seqlen_q: int, rows: int | None = None
+    ) -> None:
+        super().publish_capture_layout(bs, max_seqlen_q, rows)
         if self._verify_capture_needs_q_keys(max_seqlen_q):
             # Every key the q-key layout points at is the pool's first slot.
             self.model_runner.forward_vars["kv_indices"].gpu[
-                : bs * max_seqlen_q
+                : bs * max_seqlen_q if rows is None else rows
             ].zero_()
         if self.is_sparse:
             # The warmup MLA reads one selected key a row; an indexer writes
             # only a row's context, which leaves a verify's early rows empty.
-            self._sparse_kv_indices_gpu[: bs * max_seqlen_q].zero_()
+            tokens = bs * max_seqlen_q if rows is None else rows
+            self._sparse_kv_indices_gpu[:tokens].zero_()
 
     def build_for_cudagraph_capture(
-        self, bs: int, *, decode_ubatch_slices=None
+        self,
+        bs: int,
+        max_q_len: int | None = None,
+        *,
+        rows: int | None = None,
+        decode_ubatch_slices=None,
     ) -> AttentionMetaData:
+        """``max_q_len``: the query length the graph records, below the
+        verify length for a DSpark query bucket; None records that length.
+        ``rows``: the tokens it records over where not ``bs * max_q_len``, a
+        ragged recording's (`decode_rows_by_capacity`), laid out by the
+        lengths the runner published."""
         self._check_metadata_writable("mla_csr")
         var = self.model_runner.forward_vars
-        max_q_len = var["mtp_k"] + 1 if "mtp_k" in var else 1
-        self.publish_capture_layout(bs, max_q_len)
+        if max_q_len is None:
+            max_q_len = var["mtp_k"] + 1 if "mtp_k" in var else 1
+        self.publish_capture_layout(bs, max_q_len, rows)
         sparse_kv_indptr = var["sparse_kv_indptr"].gpu if self.is_sparse else None
-        scheduled_tokens = bs * max_q_len
+        scheduled_tokens = bs * max_q_len if rows is None else rows
         is_sparse_mtp = self.is_sparse and max_q_len > 1
         cp_round_robin = self.dcp_world_size > 1 and max_q_len > 1
         dcp_local_context_lens = None

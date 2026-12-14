@@ -165,6 +165,9 @@ def test_default_first_decode_keeps_ragged_shrink(mixed):
         total_tokens_num_prefill=0,
         total_tokens_num=8,
     )
+    # The step after a prefill-only forward asks whether it may run ragged all
+    # the same (`ragged_boundary`, off here).
+    runner._dspark_carried = partial(ModelRunner._dspark_carried, runner)
     ModelRunner._dspark_apply_ragged(runner, batch, 2, 4, {3: 0, 4: 2})
     assert batch.num_scheduled_tokens.tolist() == ([4, 4] if mixed else [1, 3])
 

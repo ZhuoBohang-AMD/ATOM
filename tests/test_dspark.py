@@ -1447,6 +1447,7 @@ def test_confidence_is_sliced_back_before_the_verify_scheduler(monkeypatch):
     sched = types.SimpleNamespace(
         compute_ell=lambda conf: seen.setdefault("ell_bs", conf.shape[0]),
         set_last_ell=lambda ell: None,
+        full_length_wins=lambda requests, width: False,
     )
     monkeypatch.setattr(DSparkProposer, "verify_scheduler", sched, raising=False)
     fc = _stub_forward_context(scheduled_bs=44, target_bs=48)

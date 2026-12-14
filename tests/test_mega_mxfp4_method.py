@@ -126,8 +126,7 @@ def test_eplb_controls_effective_triton_backend(
     assert method.use_triton_decode is expected_triton
 
 
-@pytest.mark.parametrize("fp8_activations", [False, True])
-def test_standard_post_routing_arguments_are_preserved(monkeypatch, fp8_activations):
+def _fused_moe_calls(monkeypatch):
     calls = []
 
     def fake_fused_moe(*args, **kwargs):
@@ -135,6 +134,10 @@ def test_standard_post_routing_arguments_are_preserved(monkeypatch, fp8_activati
         return "output"
 
     monkeypatch.setattr(moe_mod, "fused_moe", fake_fused_moe)
+    return calls
+
+
+def _tp_mxfp4_method(fp8_activations=False):
     method = object.__new__(moe_mod.Mxfp4MoEMethod)
     method.fused_experts = None
     method.use_flydsl_herd = False
@@ -150,7 +153,11 @@ def test_standard_post_routing_arguments_are_preserved(monkeypatch, fp8_activati
     method.use_triton = False
     method.use_triton_decode = False
     method.use_triton_ep = False
-    layer = SimpleNamespace(
+    return method
+
+
+def _mxfp4_layer():
+    return SimpleNamespace(
         w13_weight="w1",
         w2_weight="w2",
         w13_weight_scale="w1_scale",
@@ -162,6 +169,13 @@ def test_standard_post_routing_arguments_are_preserved(monkeypatch, fp8_activati
         expert_mask="mask",
         swiglu_limit=7.0,
     )
+
+
+@pytest.mark.parametrize("fp8_activations", [False, True])
+def test_standard_post_routing_arguments_are_preserved(monkeypatch, fp8_activations):
+    calls = _fused_moe_calls(monkeypatch)
+    method = _tp_mxfp4_method(fp8_activations)
+    layer = _mxfp4_layer()
 
     result = method.apply(
         layer=layer,
@@ -198,6 +212,38 @@ def test_standard_post_routing_arguments_are_preserved(monkeypatch, fp8_activati
         "gate_mode": moe_mod.GateMode.INTERLEAVE.value,
         "swiglu_limit": 7.0,
     }
+
+
+def test_pad_rows_reach_fused_moe_with_valid_expert_ids(monkeypatch):
+    # A graph bucket's rows past the pass's real count route to -1 with zero
+    # weights; the fused shared expert's column keeps its id. aiter's FLAT
+    # one-stage kernels index the experts by every row's ids, count or not.
+    calls = _fused_moe_calls(monkeypatch)
+    topk_ids = torch.tensor(
+        [[3, 1, 128], [2, 0, 128], [-1, -1, 128]], dtype=torch.int32
+    )
+    topk_weights = torch.tensor([[0.6, 0.4, 1.0], [0.7, 0.3, 1.0], [0.0, 0.0, 1.0]])
+    real_rows = torch.tensor([2], dtype=torch.int32)
+
+    _tp_mxfp4_method().apply(
+        layer=_mxfp4_layer(),
+        x="x",
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        global_num_experts=129,
+        activation="silu",
+        scheduled_tokens_gpu=real_rows,
+    )
+
+    args, kwargs = calls.pop()
+    assert torch.equal(
+        args[4],
+        torch.tensor([[3, 1, 128], [2, 0, 128], [0, 0, 128]], dtype=torch.int32),
+    )
+    assert args[3] is topk_weights
+    assert kwargs["num_local_tokens"] is real_rows
+    # The routing's own buffer is left as it routed.
+    assert topk_ids[2].tolist() == [-1, -1, 128]
 
 
 def test_mega_eplb_views_are_expert_major_aliases():

@@ -128,6 +128,7 @@ from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
     page_entry_bytes,
     plan_pools,
 )
+from atom.model_ops.attentions.token_layout.decode import capture_query_lengths
 from atom.model_ops.decode_input_ids import (
     NEW_SEQUENCE,
     fill_deferred_decode_ids,
@@ -154,6 +155,7 @@ from atom.mono.lm_head.serves import deployment_refusal as mono_head_refusal
 from atom.mono.runtime.step_override import StepOverrideModel
 from atom.sampling_params import RequiredChannel
 from atom.spec_decode.drafter import Drafter
+from atom.spec_decode.dspark_scheduler import tier_query_bound
 from atom.spec_decode.pp_aux_relay import PPAuxRelay
 from atom.spec_decode.status import SpecStatusQueue
 from atom.utils import (
@@ -883,17 +885,30 @@ class tokenIDProcessor:
         group = publication_group
         group.set_counts({"input_ids": total_tokens, "decode_src": bs, "batch_info": 3})
         group.publish()
+        # A device-split step's requests may each take up to their whole span.
+        # Not with a new request among them: its drafts are staged above, at
+        # the host's rows.
+        device_step = getattr(self.runner, "dspark_device_step", None)
+        if device_step is not None and num_new_seqs == 0:
+            self.runner.dspark_device_layout(self.decode_src.gpu[:bs])
+            max_tokens_per_seq = device_step.full_q
+        else:
+            max_tokens_per_seq = int(lens.max()) if bs else 1
         # How wide the forward reads: a replayed decode graph takes a fixed
-        # `running_bs * tokens_per_seq` whatever the batch scheduled, and `bs`
-        # sits between two captured buckets on most steps -- a 65-request batch
+        # `running_bs * tokens_per_seq` whatever the batch scheduled -- a
+        # ragged DSpark step the rows it was packed into -- and `bs` sits
+        # between two captured buckets on most steps -- a 65-request batch
         # replays the 128 graph. The kernel zeroes the difference.
         fill_to = total_tokens_decode
         if not is_mixed and not self.runner.enforce_eager:
             gbs = next(
                 (g for g in reversed(self.runner.capture_sizes) if g >= bs), None
             )
+            rows = self.runner.dspark_decode_rows
             if gbs is not None:
-                fill_to = max(fill_to, int(gbs) * tokens_per_seq)
+                fill_to = max(
+                    fill_to, int(gbs) * tokens_per_seq if rows is None else rows
+                )
         fill_deferred_decode_ids(
             (
                 self.input_ids.gpu[total_tokens_prefill:]
@@ -904,7 +919,7 @@ class tokenIDProcessor:
             self.decode_src.gpu[:bs],
             self.prev_token_ids,
             self.draft_token_ids if self.pre_num_decode_token_per_seq > 1 else None,
-            max_tokens_per_seq=int(lens.max()) if bs else 1,
+            max_tokens_per_seq=max_tokens_per_seq,
             width=fill_to,
         )
 
@@ -1231,6 +1246,15 @@ class ModelRunner:
             if isinstance(self.model, StepOverrideModel)
             else None
         )
+        # DSpark ``device_alloc``: the step being prepared whose drafts the
+        # device splits, and the last step's query lengths it split them into.
+        self.dspark_device_step = None
+        self.dspark_device_lens = None
+        # The rows of the FULL recording a ragged DSpark step being prepared
+        # replays, and the rows decodes are recorded over a capture size
+        # (`capture_cudagraph`).
+        self.dspark_decode_rows = None
+        self.decode_graph_rows: dict[int, list[int]] = {}
         self._init_forward_vars_ring()
         self._init_h2d_publication()
         if config.enable_mixed_prefill_decode:
@@ -1244,6 +1268,7 @@ class ModelRunner:
         self._diag_point("post_load")
         self._maybe_warmup()
         self._diag_point("post_warmup")
+        self._check_dspark_device_alloc()
 
         # Restore the implicit CPU default. An explicit "cpu" leaves a
         # DeviceContext intercepting every torch call during serving, including
@@ -3121,12 +3146,13 @@ class ModelRunner:
     def _dspark_apply_ragged(self, batch, scheduled_bs, full_q, by_req):
         """DSpark per-request RAGGED verify (paper §5.2 avoid-padding).
 
-        Sets num_scheduled_tokens[i] = max(ell_i, num_bonus_i) + 1, clamped to
-        [1, full_q] -- both terms request i's own, so two requests that accepted
-        2 and 5 forward 3 and 6 tokens, not 6 and 6. Downstream V4 attn is
+        Sets num_scheduled_tokens[i] = ell_i + 1, clamped to [1, full_q] --
+        request i's own, so two requests scheduled 2 and 5 drafts forward 3 and
+        6 tokens, not 6 and 6. Downstream V4 attn is
         marker-driven (cu_seqlens etc.), so ragged lengths flow through
         unchanged; the dropped draft suffix is re-drafted next step (lossless).
-        KV stays reserved at mtp_k+1.
+        KV stays reserved at mtp_k+1. Returns the step's ``max_seqlen_q``, or
+        None when it stays rectangular.
         """
         old_nst = batch.num_scheduled_tokens
 
@@ -3145,37 +3171,35 @@ class ModelRunner:
             else None
         )
         # Keep the decode set and order stable across steps. Prefill rows may
-        # change independently; their bonus counts never bound decode spans.
-        # With mixed enabled, previous prefill rows are excluded from this
+        # change independently. With mixed enabled, previous prefill rows are
+        # excluded from this
         # comparison. Flag-off retains the ordinary request-order criterion.
-        # Any change to that order is a boundary step.
+        # Any change to that order is a boundary step: rectangular, unless
+        # every request of it ran the decode before it (`_dspark_carried`).
+        carried = False
         if prev_req is None or prev_req != cur_req:
-            return  # boundary / reorder step: skip ragged, stay rectangular
+            if not self._dspark_carried(batch, prev_b, prev_req, cur_req):
+                return  # boundary / reorder step: skip ragged, stay rectangular
+            carried = True
 
-        # Positional, which is what the `prev_req == cur_req` guard buys: entry
-        # i is request i's own count from the step that produced it, before
-        # `prepare_input_ids` remaps the deferred rows.
-        nb = batch.num_bonus[row0:] if row0 else batch.num_bonus
         decode_nst = old_nst[row0:] if row0 else old_nst
 
         from atom.spec_decode.dspark_scheduler import (
             quantize_to_bucket,
+            ragged_graph_rows,
             ragged_verify_lens,
             resize_decode_tokens,
             resolve_q_buckets,
+            tier_query_bound,
         )
 
-        # Bounded per request by nb[i]+1 (its anchor must stay inside its OWN
-        # segment) and old_nst[i] (a stale ell must not grow a seq past what the
-        # scheduler scheduled). None -> some request's bounds cross.
+        # Bounded per request by old_nst[i]: a stale ell must not grow a seq
+        # past what the scheduler scheduled.
         new_len = ragged_verify_lens(
             (by_req.get(rid) for rid in cur_req),
             full_q,
-            nb,
             decode_nst,
         )
-        if new_len is None:
-            return  # stay rectangular
 
         if not (new_len < decode_nst).any():
             return  # nothing to shrink this step -> Phase-1 layout
@@ -3184,18 +3208,22 @@ class ModelRunner:
         # batch is rewritten. Shrinking the flat token layout is only safe if the
         # replay can follow it down; when it cannot, the rebuild is what makes
         # the step unsafe, so the decision has to come first.
-        #   * max_seqlen_q (scalar) q_eff : the PER-SEQ length bound
-        #     (>= max(new_len), quantized up to a captured bucket). Per-seq
-        #     structures (compressor grid, rectangular indexer) size by it, so no
-        #     seq can overflow them. It is NOT the total compute size -- that is
-        #     running_tokens, bucketed from the scheduled tokens' real sum, so a
-        #     long-tail seq no longer inflates the batch row count.
+        #   * max_seqlen_q (scalar) q_eff, eager or TR_HYBRID: the PER-SEQ
+        #     length bound (>= max(new_len), quantized up to a captured
+        #     bucket). Per-seq structures (compressor grid, rectangular
+        #     indexer) size by it, so no seq can overflow them. It is NOT the
+        #     total compute size -- that is running_tokens, bucketed from the
+        #     scheduled tokens' real sum, so a long-tail seq no longer inflates
+        #     the batch row count.
+        #   * under FULL graphs it is the recording's (`tier_query_bound`), and
+        #     the rows it was recorded over are the compute size; see that
+        #     branch.
         buckets = resolve_q_buckets(self.config.dspark.ragged_graph_sizes, full_q)
         if self.enforce_eager or batch.is_mixed:
             # Eager: no graph → capacity == exact Σ (no bucket). Scalar = batch max
             # real len (positions/attn bound); layout is pure flat Σ.
             q_eff = int(new_len.max()) if scheduled_bs > 0 else full_q
-        else:
+        elif self._tr_hybrid_active():
             # Graph: q_eff = smallest bucket >= the real MAX per-seq len, so no
             # seq ever exceeds q_eff. Per-seq structures (compressor grid,
             # rectangular indexer) size by q_eff and can't overflow -- no separate
@@ -3207,15 +3235,36 @@ class ModelRunner:
                 if scheduled_bs > 0
                 else full_q
             )
-            # Under FULL cudagraphs nothing flat is recorded, so a packed run has
-            # no width to land on and shrinking buys nothing -- the replay is
-            # rectangular either way. WHICH width it lands on is not asked here:
-            # `ForwardMode.decide` settles that on the DP-agreed total, and a
-            # second search on this rank's own count is how the two came to
-            # disagree. A miss there forwards the run eagerly, which is what the
-            # branch above already does under `enforce_eager`.
-            if not self._tr_hybrid_active():
+        else:
+            # FULL graphs: a recording runs the rows it was recorded over
+            # whatever its requests' lengths, so the step replays the fewest
+            # recorded rows that hold its tokens (`ragged_graph_rows`) -- only
+            # where the recordings read rows by request (`decode_graph_rows`).
+            if not self._ragged_rows_by_capacity():
                 return  # stay rectangular
+            rung = int(
+                np.searchsorted(self.capture_sizes_np, max(batch.total_seqs_num, 1))
+            )
+            if rung >= len(self.capture_sizes_np):
+                return  # no recording holds the batch: it runs rectangular, eagerly
+            size = int(self.capture_sizes_np[rung])
+            rows = ragged_graph_rows(
+                new_len, size, self.decode_graph_rows[size], full_q
+            )
+            if rows is None:
+                return  # stay rectangular
+            if self._dspark_full_is_cheaper(scheduled_bs, int(new_len.sum()), full_q):
+                return  # the full length runs no slower: verify it all
+            self.dspark_decode_rows = rows
+            q_eff = tier_query_bound(rows, size, full_q)
+            if getattr(self.config.dspark, "device_alloc", False):
+                self.dspark_device_step = self._dspark_device_step(
+                    batch,
+                    scheduled_bs,
+                    new_len,
+                    full_q,
+                    drafted=list(prev_req) if carried else None,
+                )
 
         resize_decode_tokens(batch, new_len)
         # No marker is published for "this step shrank": a shrunk step is
@@ -3223,6 +3272,160 @@ class ModelRunner:
         # those. `scheduled_spec_decode_tokens` keeps its full width --
         # `prepare_input_ids` slices it per request (`spec[i, :len_i - 1]`).
         return int(q_eff)
+
+    def _dspark_full_is_cheaper(self, scheduled_bs, tokens, full_q) -> bool:
+        """Whether the cost table prices this ragged step at no less than its
+        full length (`VerifyScheduler.full_is_cheaper`), as where the full
+        length runs a path the shorter recordings do not. The lengths came
+        from older drafts, so verifying them all instead stays lossless."""
+        verify_scheduler = getattr(
+            getattr(self, "drafter", None), "verify_scheduler", None
+        )
+        return verify_scheduler is not None and verify_scheduler.full_is_cheaper(
+            scheduled_bs, tokens, full_q
+        )
+
+    def _dspark_carried(self, batch, prev_b, prev_req, cur_req) -> bool:
+        """Whether a step whose requests are not the previous forward's, in its
+        order, may still run ragged (DSpark ``ragged_boundary``): the previous
+        forward was a decode that held every request of this one -- some of its
+        requests finished, or the order changed. Every request then verifies
+        the draft that decode proposed, whose ids and survival the device
+        holds a row each (`tokenIDProcessor.decode_src` says which), and its
+        length comes from an older draft (`VerifyScheduler._resolve_ell`), as
+        on a step between the same requests. A step after a prefill-only
+        forward, or one a new request joins, stays rectangular: the requests
+        that forward left out are staged from the host at the host's lengths,
+        and the survival of their drafts is no longer kept."""
+        if not getattr(self.config.dspark, "ragged_boundary", False):
+            return False
+        if prev_req is None or prev_b.total_seqs_num_prefill:
+            return False
+        if batch.total_seqs_num_prefill or batch.is_mixed:
+            return False
+        ran = set(prev_req)
+        return all(req in ran for req in cur_req)
+
+    def _dspark_device_step(self, batch, scheduled_bs, new_len, full_q, drafted=None):
+        """The device's split of this ragged step's drafts (DSpark
+        ``device_alloc``), or None to keep the host's lengths: the host lays the
+        step out as now, and its drafts in all (``Σ new_len - requests``) go
+        where the survival this step's draft just computed is highest. Only
+        where no host reader needs a request's own length: no prefill, log
+        probabilities or structured output. A step verifying no draft has
+        nothing to split, and is laid out a request a row.
+
+        ``drafted``: the requests of the decode that proposed this step's
+        drafts, where they are not this step's in its order
+        (`_dspark_carried`). The survival kept is then a row a request of that
+        decode, and the layout takes this step's rows of it."""
+        verify_scheduler = getattr(
+            getattr(self, "drafter", None), "verify_scheduler", None
+        )
+        if verify_scheduler is None:
+            return None
+        if batch.total_seqs_num_prefill or scheduled_bs == 0 or batch.is_dummy_run:
+            return None
+        if batch.any_logprobs or getattr(batch, "structured_requests", None):
+            return None
+        budget = int(new_len.sum()) - scheduled_bs
+        if budget == 0:
+            return None
+        survival = verify_scheduler.survival(
+            scheduled_bs if drafted is None else len(drafted)
+        )
+        if survival is None:
+            return None
+        if drafted is not None and verify_scheduler.survival_req_ids != drafted:
+            return None  # the survival kept is some other forward's draft's
+        from atom.spec_decode.dspark_device_alloc import DeviceAllocStep
+
+        return DeviceAllocStep(
+            budget=budget,
+            survival=survival,
+            full_q=full_q,
+            carried=drafted is not None,
+        )
+
+    def _shape_dspark_device_step(self, forward_mode, spec_decode_indices) -> None:
+        """Give the device-split step its shape once the step's mode is
+        settled, or drop it where the mode cuts the step apart."""
+        step = self.dspark_device_step
+        if (
+            spec_decode_indices is None
+            or forward_mode.is_prefill
+            or forward_mode.ubatch_slices is not None
+            or forward_mode.decode_ubatch_slices is not None
+        ):
+            self.dspark_device_step = None
+            return
+        assert spec_decode_indices[1] == step.budget, (spec_decode_indices, step)
+        step.running_bs = forward_mode.running_bs
+        step.rows = forward_mode.running_tokens
+
+    def dspark_device_layout(self, decode_src: torch.Tensor) -> None:
+        """Lay the device-split step's query rows and verify indices out at the
+        device's split, over what the host just published: before the token
+        assembly and the attention metadata read them. ``decode_src``: the row
+        each request of the step held in the forward before it, published with
+        the step's ids."""
+        from atom.spec_decode.dspark_device_alloc import (
+            allocate_top_c,
+            query_layout,
+            spec_indices,
+        )
+
+        step = self.dspark_device_step
+        var = self.forward_vars
+        survival = step.survival
+        if step.carried:
+            # The survival is a row a request of the decode that drafted.
+            survival = survival.index_select(0, decode_src.to(torch.int64))
+        drafts = allocate_top_c(survival, step.budget)
+        step.lens = drafts + 1
+        cu_seqlens_q = var["cu_seqlens_q"].gpu
+        query_layout(
+            step.lens,
+            step.running_bs,
+            step.rows,
+            cu_seqlens_q=cu_seqlens_q,
+            batch_ids=var["batch_id_per_q_token"].gpu,
+        )
+        spec_indices(
+            drafts,
+            cu_seqlens_q,
+            step.budget,
+            cu_num_draft_tokens=var["cu_num_draft_tokens"].gpu,
+            target_logits_indices=var["target_logits_indices"].gpu,
+            bonus_logits_indices=var["bonus_logits_indices"].gpu,
+        )
+
+    def _check_dspark_device_alloc(self) -> None:
+        """Refuse DSpark ``device_alloc`` where a step's drafts cannot be split
+        on the device, rather than quietly verifying the host's lengths."""
+        if not getattr(self.config.dspark, "device_alloc", False):
+            return
+        reasons = []
+        if not self.attn_metadata_builder.supports_device_alloc():
+            reasons.append(
+                f"{type(self.attn_metadata_builder).__name__} does not lay its "
+                "decode rows out on the device"
+            )
+        if self.enforce_eager or self._tr_hybrid_active():
+            reasons.append("only FULL decode graphs split on the device")
+        if self.config.parallel_config.data_parallel_size > 1:
+            reasons.append("data parallel")
+        if self.config.enable_tbo or self.config.enable_tbo_decode:
+            reasons.append("two-batch overlap")
+        if get_pcp_world_size() > 1:
+            reasons.append("prefill context parallel")
+        lossless = _draft_lossless(self)
+        if lossless is not None and lossless.block_verify:
+            # Its accept walks a request's drafts as one block; only the token
+            # rule's verdict at a draft reads nothing past it.
+            reasons.append("block verification of a split step is not validated")
+        if reasons:
+            raise ValueError("DSpark device_alloc: " + "; ".join(reasons))
 
     def _verifies_drafts(self, batch: ScheduledBatch, is_prefill: bool) -> bool:
         """Whether this forward scores drafts with the rejection sampler.
@@ -3452,6 +3655,8 @@ class ModelRunner:
 
     @_profile_runner_stage
     def prepare_model(self, batch: ScheduledBatch):
+        self.dspark_device_step = self.dspark_device_lens = None
+        self.dspark_decode_rows = None
         shrunk_q = self._dspark_apply_q_bucket(batch)
         # The step's shape, settled once. Here rather than in prepare_inputs
         # because DSpark under DP needs the reduced query length BEFORE
@@ -3475,6 +3680,7 @@ class ModelRunner:
             graph_shapes=self._producer_graph_shapes(),
             tbo_decode=self.config.enable_tbo_decode,
             tbo_decode_graphs=self.tbo_decode_graphs,
+            decode_rows=self.dspark_decode_rows,
         )
         forward_mode = self._cut_ubatches(forward_mode, batch)
         # The step's DP sync, identical on every rank, for readers after the
@@ -3517,6 +3723,8 @@ class ModelRunner:
             spec_decode_indices = self.drafter.prepare_spec_decode_indices(
                 lens, cu_end, token_group
             )
+        if self.dspark_device_step is not None:
+            self._shape_dspark_device_step(forward_mode, spec_decode_indices)
         # A step built without the previous verify's host-side status takes it
         # after the target's launch (`forward`): a pure prefill, or a decode
         # whose builder advances from the previous verdict on the device.
@@ -3542,12 +3750,19 @@ class ModelRunner:
                 batch, forward_mode.max_seqlen_q
             ),
         )
+        step = self.dspark_device_step
+        if step is not None and step.lens is None:
+            # The token assembly kept the host's layout: so does the rest.
+            self.dspark_device_step = None
         self.prepare_inputs(
             batch,
             input_ids,
             forward_mode=forward_mode,
             spec_decode_indices=spec_decode_indices,
         )
+        # Its metadata is laid out; the step log reads its lengths afterwards.
+        step, self.dspark_device_step = self.dspark_device_step, None
+        self.dspark_device_lens = None if step is None else step.lens
         if not self.spec_status_deferred:
             # Whatever the builder left owed is taken before the launch, last:
             # the preparation above overlaps the wait.
@@ -3973,11 +4188,7 @@ class ModelRunner:
                     if self._served is not None:
                         return None
 
-                self.req_graph.replay(
-                    key=request_bucket(
-                        running_bs, forward_context.attn_metadata.max_seqlen_q
-                    )
-                )
+                self.req_graph.replay(key=request_bucket(running_bs, running_tokens))
                 # Drafter aux buffers (if any) refresh on replay: their in-place
                 # copy ops were captured into the graph.
                 hidden_states = self.forward_vars["outputs"][:running_tokens]
@@ -4381,6 +4592,13 @@ class ModelRunner:
         self.forward_done_event.record(
             None if self._served is None else self._served.output_stream
         )
+        step_log = getattr(
+            getattr(getattr(self, "drafter", None), "verify_scheduler", None),
+            "step_log",
+            None,
+        )
+        if step_log is not None:
+            step_log.mark_forward_done()
         if (
             self._pp_last_async_out
             and not need_logprobs
@@ -4458,6 +4676,36 @@ class ModelRunner:
         if verify_scheduler is not None:
             dspark_ell = verify_scheduler.ell_nonblocking()
 
+        # What this forward spent verifying drafts: its decode rows, after any
+        # confidence-scheduled shrink, and the requests they belong to.
+        verify_tokens = None
+        if spec_decode_metadata is not None and not batch.is_dummy_run:
+            verify_tokens = (
+                int(batch.total_tokens_num_decode),
+                int(batch.total_seqs_num_decode),
+            )
+        if step_log is not None:
+            decodes = slice(batch.total_seqs_num_prefill, batch.total_seqs_num)
+            host_lens = batch.num_scheduled_tokens[decodes]
+            forward_mode = get_forward_context().context.forward_mode
+            step_log.forward_record(
+                verified=verify_tokens is not None,
+                deferred=self.tokenID_processor.is_deferred_out,
+                prefill=(batch.total_seqs_num_prefill, batch.total_tokens_num_prefill),
+                req_ids=batch.req_ids[decodes],
+                lens=(
+                    host_lens
+                    if self.dspark_device_lens is None
+                    else self.dspark_device_lens
+                ),
+                host_lens=host_lens,
+                verdict_req_ids=req_ids_out,
+                bonus=prev_bonus_num,
+                rejected=prev_rejected_num,
+                rows=forward_mode.running_tokens,
+                graph=forward_mode.use_cudagraph,
+            )
+
         return ScheduledBatchOutput(
             req_ids=req_ids_out,
             token_ids=token_ids_out,
@@ -4468,6 +4716,7 @@ class ModelRunner:
             logprobs=logprobs_map,
             dspark_ell=dspark_ell,
             constraint_errors=constraint_errors(self),
+            verify_tokens=verify_tokens,
         )
 
     def _defer_pp_last_output(self, batch: ScheduledBatch, sampled_tokens):
@@ -4733,7 +4982,7 @@ class ModelRunner:
         )
 
     def _producer_graph_shapes(self):
-        """The recorded `(bs, q)` keys, for the one runner allowed to miss them.
+        """The recorded `(bs, rows)` keys, for the one runner allowed to miss them.
 
         A P/D producer keeps its drafter, so capture records q=mtp_k+1, but
         every decode it runs is q=1 -- on every rank, its DP dummy included --
@@ -5053,6 +5302,49 @@ class ModelRunner:
         sizes = dspark.ragged_graph_sizes if dspark.ragged else dspark.q_buckets
         return resolve_q_buckets(sizes, full_q)
 
+    def _ragged_rows_by_capacity(self) -> bool:
+        """Whether ragged DSpark decodes replay FULL graphs recorded over rows
+        that their requests' lengths are read into (`decode_row_tiers`):
+        FULL graphs on a backend whose recordings read rows by request
+        (`decode_rows_by_capacity`), each rank's step its own (no DP) and no
+        decode split into microbatches (no TBO decode). Capture and every
+        step ask alike."""
+        return bool(
+            hasattr(self, "drafter")
+            and self.drafter.uses_confidence_schedule
+            and self.config.dspark.ragged
+            and not self.enforce_eager
+            and not self._tr_hybrid_active()
+            and self.config.parallel_config.data_parallel_size == 1
+            and not self.config.enable_tbo_decode
+            and self.attn_metadata_builder.decode_rows_by_capacity()
+        )
+
+    def _decode_graph_rows(self, bs: int, full_q: int) -> list[int]:
+        """The rows decodes of ``bs`` requests are recorded over: ``bs * q``
+        for each captured query length, finer under ragged FULL graphs
+        (`decode_row_tiers`)."""
+        q_buckets = self._dspark_capture_q_buckets(full_q)
+        if not self._ragged_rows_by_capacity():
+            return [bs * q for q in q_buckets]
+        from atom.spec_decode.dspark_scheduler import decode_row_tiers
+
+        return decode_row_tiers(
+            bs, q_buckets, full_q, self.config.dspark.ragged_row_step
+        )
+
+    def _decode_graph_buckets(self):
+        """The recorded decode buckets, ``(bs, rows)`` (`decode_graph_rows`):
+        every capture size's i-th rows before any size's next, the sizes in
+        `capture_sizes` order -- with rows ``bs * q`` alone, a query length's
+        graph set at a time."""
+        levels = max(map(len, self.decode_graph_rows.values()), default=0)
+        for level in range(levels):
+            for bs in self.capture_sizes:
+                rows = self.decode_graph_rows.get(bs, ())
+                if level < len(rows):
+                    yield bs, rows[level]
+
     def _token_graph_bytes_per_token(self) -> float:
         """Estimated GPU bytes a recorded token graph retains per token.
 
@@ -5292,22 +5584,34 @@ class ModelRunner:
         build_capture = self.attn_metadata_builder.build_for_cudagraph_capture
         _build_params = inspect.signature(build_capture).parameters
         supports_dynamic_q_len = "max_q_len" in _build_params
+        # The rows each capture size's decodes are recorded over; a backend
+        # recording rows its requests' lengths are read into is built at them.
+        rows_by_capacity = self._ragged_rows_by_capacity()
+        if rows_by_capacity and not {"rows", "max_q_len"} <= _build_params.keys():
+            raise TypeError(
+                f"{type(self.attn_metadata_builder).__name__} packs ragged decodes "
+                "into FULL graphs but its capture builder takes no rows"
+            )
+        self.decode_graph_rows = {
+            bs: self._decode_graph_rows(bs, full_q_len) for bs in self.capture_sizes
+        }
 
         raw_build_capture = build_capture
 
         def stage_and_build(*args, **kwargs):
             bs = kwargs.get("bs", args[0] if args else None)
             q_len = kwargs.get("max_q_len", full_q_len)
-            tokens = bs * q_len
+            tokens = kwargs.get("rows") or bs * q_len
+            lengths = capture_query_lengths(bs, tokens)
+            assert lengths.max() <= q_len, (bs, tokens, q_len)
             self.attn_metadata_builder.publish_query_metadata(
-                np.full(bs, q_len, dtype=np.int32),
-                bs,
-                tokens,
-                kwargs.get("decode_ubatch_slices"),
+                lengths, bs, tokens, kwargs.get("decode_ubatch_slices")
             )
-            self.forward_vars["positions"].np[:tokens] = (
-                np.arange(tokens, dtype=np.int64) % q_len
-            )
+            cu_seqlens_q = np.zeros(bs + 1, dtype=np.int64)
+            np.cumsum(lengths, out=cu_seqlens_q[1:])
+            self.forward_vars["positions"].np[:tokens] = np.arange(
+                tokens, dtype=np.int64
+            ) - np.repeat(cu_seqlens_q[:-1], lengths)
             return raw_build_capture(*args, **kwargs)
 
         @wraps(raw_build_capture)
@@ -5322,115 +5626,126 @@ class ModelRunner:
                 graph_capture(),
                 self.capture_profiler as prof,
             ):
-                for max_q_len in q_buckets:
-                    capture_range = (
-                        tqdm.tqdm(self.capture_sizes)
-                        if self.rank == 0
-                        else self.capture_sizes
+                capture_range = list(self._decode_graph_buckets())
+                if self.rank == 0:
+                    capture_range = tqdm.tqdm(capture_range)
+                for bs, running_tokens in capture_range:
+                    # The bucket's rows, which every DP rank records alike, and
+                    # the query length its requests are bound by.
+                    max_q_len = (
+                        tier_query_bound(running_tokens, bs, full_q_len)
+                        if rows_by_capacity
+                        else running_tokens // bs
                     )
-                    for bs in capture_range:
-                        if self.rank == 0:
-                            capture_range.set_description(
-                                f"Capturing {bs=}, {max_q_len=}"
-                            )
-
-                        # The bucket's rows, which every DP rank records alike.
-                        running_tokens = bs * max_q_len
-                        if tr_hybrid and (
-                            running_tokens in TokenGraph.captured_sizes("decode")
-                            or self._skip_token_bucket(sp_local_len(running_tokens))
-                        ):
-                            continue
-                        # Names the capture trace this iteration will export. Set
-                        # after the skip above so a skipped bs never claims a file;
-                        # its handful of Python statements just fold into the next
-                        # iteration's window.
-                        self._capture_trace_tag = f"bs_{bs}_q_{max_q_len}"
-                        # A bucket that splits is recorded split at the bucket
-                        # (`ForwardMode.decode_ubatch_slices`).
-                        ubatch_slices = self._bucket_ubatches(bs, max_q_len)
-                        capture_kwargs = {
-                            "bs": bs,
-                            "decode_ubatch_slices": ubatch_slices,
-                        }
-                        if supports_dynamic_q_len:
-                            capture_kwargs["max_q_len"] = max_q_len
-                        attn_metadata, context = build_capture(**capture_kwargs)
-                        if self.use_mrope:
-                            mrope_positions = self._mrope_positions_view(running_tokens)
-                            mrope_positions.copy_(
-                                positions[:running_tokens].unsqueeze(0).expand(3, -1)
-                            )
-                            context.positions = mrope_positions
-                        self.running_tokens_per_dp_rank.fill(running_tokens)
-                        set_forward_context(
-                            attn_metadata=attn_metadata,
-                            atom_config=self.config,
-                            context=context,
-                            running_tokens_per_dp_rank=self.running_tokens_per_dp_rank,
-                            ubatch_slices=ubatch_slices,
-                            in_hipgraph=True,
+                    if self.rank == 0:
+                        capture_range.set_description(
+                            f"Capturing {bs=}, rows={running_tokens}, {max_q_len=}"
                         )
-
-                        # Warmup
-                        model_positions = (
-                            self._mrope_positions_view(running_tokens)
-                            if self.use_mrope
-                            else positions[:running_tokens]
+                    if tr_hybrid and (
+                        running_tokens in TokenGraph.captured_sizes("decode")
+                        or self._skip_token_bucket(sp_local_len(running_tokens))
+                    ):
+                        continue
+                    # Names the capture trace this iteration will export. Set
+                    # after the skip above so a skipped bs never claims a file;
+                    # its handful of Python statements just fold into the next
+                    # iteration's window.
+                    self._capture_trace_tag = (
+                        f"bs_{bs}_rows_{running_tokens}"
+                        if rows_by_capacity
+                        else f"bs_{bs}_q_{max_q_len}"
+                    )
+                    # A bucket that splits is recorded split at the bucket
+                    # (`ForwardMode.decode_ubatch_slices`).
+                    ubatch_slices = self._bucket_ubatches(bs, max_q_len)
+                    capture_kwargs = {
+                        "bs": bs,
+                        "decode_ubatch_slices": ubatch_slices,
+                    }
+                    if supports_dynamic_q_len:
+                        capture_kwargs["max_q_len"] = max_q_len
+                    if rows_by_capacity:
+                        capture_kwargs["rows"] = running_tokens
+                    attn_metadata, context = build_capture(**capture_kwargs)
+                    if self.use_mrope:
+                        mrope_positions = self._mrope_positions_view(running_tokens)
+                        mrope_positions.copy_(
+                            positions[:running_tokens].unsqueeze(0).expand(3, -1)
                         )
-                        model_output = self.model(
-                            input_ids[:running_tokens], model_positions
-                        )
-                        outputs[:running_tokens] = model_output
-                        if self.verify_head is not None:
-                            # the head a step runs after this forward, warmed
-                            # with it: its kernels compile here, not mid-serving
-                            self.verify_head.sample_token_ids(outputs[:running_tokens])
+                        context.positions = mrope_positions
+                    self.running_tokens_per_dp_rank.fill(running_tokens)
+                    set_forward_context(
+                        attn_metadata=attn_metadata,
+                        atom_config=self.config,
+                        context=context,
+                        running_tokens_per_dp_rank=self.running_tokens_per_dp_rank,
+                        ubatch_slices=ubatch_slices,
+                        in_hipgraph=True,
+                    )
 
-                        if tr_hybrid:
-                            # TR_HYBRID: no manual whole-forward graph. The model's
-                            # token graph records this bucket, which any step of
-                            # its rows replays, whatever its requests.
-                            fc = get_forward_context()
-                            fc.tr_graph = "record"
-                            self.model(input_ids[:running_tokens], model_positions)
-                            fc.tr_graph = None
-                            if prof is not None:
-                                # Drain before closing the window so this bs's
-                                # kernels land in this bs's file. Profiling-only —
-                                # the unprofiled TR_HYBRID path stays sync-free.
-                                torch.cuda.synchronize()
-                                prof.step()
-                                self._capture_trace_tag = None
-                            continue
+                    # Warmup
+                    model_positions = (
+                        self._mrope_positions_view(running_tokens)
+                        if self.use_mrope
+                        else positions[:running_tokens]
+                    )
+                    model_output = self.model(
+                        input_ids[:running_tokens], model_positions
+                    )
+                    outputs[:running_tokens] = model_output
+                    if self.verify_head is not None:
+                        # the head a step runs after this forward, warmed
+                        # with it: its kernels compile here, not mid-serving
+                        self.verify_head.sample_token_ids(outputs[:running_tokens])
 
-                        # Capture
-                        with (
-                            record_function(f"capture_graph_bs_{bs}")
-                            if self.mark_trace
-                            else nullcontext()
-                        ):
-                            # The drafter's aux capture hook runs inside the
-                            # forward and writes its own buffers (in-graph).
-                            def full_forward(n=running_tokens, pos=model_positions):
-                                outputs[:n] = self.model(input_ids[:n], pos)
-
-                            self.h2d_owner.check_sealed()
-                            self.req_graph.record(
-                                full_forward, key=request_bucket(bs, max_q_len)
-                            )
-                        torch.cuda.synchronize()
-                        # After the sync: the warmup forward's kernels must have
-                        # completed before the window closes, or they spill into the
-                        # next bs's file.
+                    if tr_hybrid:
+                        # TR_HYBRID: no manual whole-forward graph. The model's
+                        # token graph records this bucket, which any step of
+                        # its rows replays, whatever its requests.
+                        fc = get_forward_context()
+                        fc.tr_graph = "record"
+                        self.model(input_ids[:running_tokens], model_positions)
+                        fc.tr_graph = None
                         if prof is not None:
+                            # Drain before closing the window so this bs's
+                            # kernels land in this bs's file. Profiling-only —
+                            # the unprofiled TR_HYBRID path stays sync-free.
+                            torch.cuda.synchronize()
                             prof.step()
                             self._capture_trace_tag = None
-                        # Which capture wrote into the weights, if one did.
-                        self._diag_point(
-                            f"capture_bs{bs}_q{max_q_len}",
-                            write=False,
+                        continue
+
+                    # Capture
+                    with (
+                        record_function(f"capture_graph_bs_{bs}")
+                        if self.mark_trace
+                        else nullcontext()
+                    ):
+                        # The drafter's aux capture hook runs inside the
+                        # forward and writes its own buffers (in-graph).
+                        def full_forward(n=running_tokens, pos=model_positions):
+                            outputs[:n] = self.model(input_ids[:n], pos)
+
+                        self.h2d_owner.check_sealed()
+                        self.req_graph.record(
+                            full_forward, key=request_bucket(bs, running_tokens)
                         )
+                    torch.cuda.synchronize()
+                    # After the sync: the warmup forward's kernels must have
+                    # completed before the window closes, or they spill into the
+                    # next bs's file.
+                    if prof is not None:
+                        prof.step()
+                        self._capture_trace_tag = None
+                    # Which capture wrote into the weights, if one did.
+                    self._diag_point(
+                        (
+                            f"capture_bs{bs}_rows{running_tokens}"
+                            if rows_by_capacity
+                            else f"capture_bs{bs}_q{max_q_len}"
+                        ),
+                        write=False,
+                    )
                 # Inside the `with`: graph_capture() arms the custom all-reduce for
                 # capture and pause_gc() keeps the collector from aborting one. The
                 # drafter gets the capture builder already bound to this backend's
@@ -5466,15 +5781,18 @@ class ModelRunner:
                 )
 
             # DSpark Phase 2: calibrate the SPS(B) throughput profile from the just-
-            # captured target graphs (each is a B = bs*max_q_len token forward, i.e.
-            # exactly one verification step at batch B). Cheap, GPU-only, one-shot.
+            # captured target graphs (each a forward over its B rows, i.e. exactly
+            # one verification step at batch B). Cheap, GPU-only, one-shot.
+            # A builder without `max_q_len` built every bucket at the verify length,
+            # so only that bucket's graphs time a step of their size.
             self._maybe_calibrate_dspark_sps(
                 full_q_len,
                 (
-                    partial(build_capture, max_q_len=full_q_len)
+                    build_capture
                     if supports_dynamic_q_len
-                    else build_capture
+                    else lambda max_q_len, **kwargs: build_capture(**kwargs)
                 ),
+                verify_length_only=not supports_dynamic_q_len,
             )
 
             # The captures and the calibration ran the model for real; take back
@@ -5664,20 +5982,34 @@ class ModelRunner:
 
     @torch.inference_mode()
     def _maybe_calibrate_dspark_sps(
-        self, max_q_len: int, build_step, n_iters: int = 20
+        self,
+        full_q: int,
+        build_step,
+        *,
+        verify_length_only: bool = False,
+        n_iters: int = 20,
     ) -> None:
         """Profile SPS(B) by timing the captured target graphs, then hand a dense
         cost table to the DSpark drafter (paper §3.2.2, scheduler input).
 
-        Each recorded request bucket ``request_bucket(bs, max_q_len)`` is a forward over
-        ``B = bs * max_q_len`` tokens — exactly one verification step at batch B.
-        We replay each a few times, take the median step time, and densify the
-        (B, steps/sec) samples into ``sps_table[B]``. No-op unless a DSpark
+        Each recorded request bucket ``request_bucket(bs, B)``
+        (`_decode_graph_buckets`) is a forward over ``B`` rows — exactly one
+        verification step at batch B. We replay each a few times, take the
+        median step time, and densify the (B, steps/sec) samples into
+        ``sps_table[B]``; buckets of one B (bs 2 at q 4, bs 8 at q 1) average,
+        the table being indexed by B alone. Without the buckets below the
+        verify length a one-request step has no sample under ``B = mtp_k + 1``
+        and the flat-held table prices every shorter verify alike. Under
+        ragged FULL graphs (`_ragged_rows_by_capacity`) the table is one per
+        request count instead (`capacity_step_ms`). No-op unless a DSpark
         drafter with confidence scheduling enabled is present.
 
-        ``build_step(bs=)``: the capture's builder of a bucket's synthetic
-        step, whose metadata and context each timed step runs under -- the
-        graph's as recorded, and the decode context its head reads.
+        ``build_step(bs=, max_q_len=[, rows=])``: the capture's builder of a
+        bucket's synthetic step, whose metadata and context each timed step
+        runs under -- the graph's as recorded, and the decode context its head
+        reads. ``verify_length_only``: a builder that built every bucket at
+        the verify length, so only that bucket's graphs time a step of their
+        size.
         """
         drafter = getattr(self, "drafter", None)
         if drafter is None or not drafter.is_block_drafter:
@@ -5693,38 +6025,48 @@ class ModelRunner:
             logger.info("DSpark SPS calibration disabled; using synthetic stub.")
             return
 
-        from atom.spec_decode.dspark_scheduler import build_sps_table
+        from atom.spec_decode.dspark_scheduler import build_sps_table, capacity_step_ms
 
-        # DSpark RAGGED graph: replay-based SPS calibration is UNSAFE here. Each
-        # `graph.replay()` runs the FULL decode graph (incl. SWA/KV writes) with
-        # synthetic data at real cache slots [0:bs], polluting the KV cache real
-        # requests then read. The scheduler only needs a monotone SPS(B) shape,
-        # so use a synthetic table instead (matches the proven DISABLE_SPS_CALIB
-        # path). Timed ragged calibration is a follow-up (needs a scratch KV pool
-        # + buffer save/restore around the replays).
-        if self.config.dspark.ragged:
+        # DSpark RAGGED token graphs: replay-based SPS calibration is UNSAFE
+        # here. Each `graph.replay()` runs the FULL decode graph (incl. SWA/KV
+        # writes) with synthetic data at real cache slots [0:bs], polluting the
+        # KV cache real requests then read. The scheduler only needs a monotone
+        # SPS(B) shape, so use a synthetic table instead (matches the proven
+        # DISABLE_SPS_CALIB path). Timed ragged calibration is a follow-up
+        # (needs a scratch KV pool + buffer save/restore around the replays).
+        # Under FULL graphs a ragged step replays the rectangular recordings
+        # timed here, as the q-bucket path's steps do.
+        if self.config.dspark.ragged and self._tr_hybrid_active():
             logger.info(
                 "DSpark SPS calibration skipped under RAGGED graph "
                 "(replay would pollute KV cache); using synthetic stub."
             )
             return
 
-        token_points: list[int] = []
-        sps_points: list[float] = []
-        for bs in self.capture_sizes:
-            key = request_bucket(bs, max_q_len)
+        rows_by_capacity = self._ragged_rows_by_capacity()
+        samples: dict[int, list[float]] = {}
+        # (requests, rows, median ms) of each graph timed.
+        timed: list[tuple[int, int, float]] = []
+        for bs, B in self._decode_graph_buckets():
+            if verify_length_only and B != bs * full_q:
+                continue
+            key = request_bucket(bs, B)
             if not self.req_graph.has(key):
                 continue
             replay = partial(self.req_graph.replay, key=key)
-            B = bs * max_q_len
+            q_len = tier_query_bound(B, bs, full_q) if rows_by_capacity else B // bs
             # the rows the recorded forward writes (`capture_cudagraph`)
             hidden = self.forward_vars["outputs"][:B]
             # Every row of the recording is real here: time the whole of it,
             # staged as the capture staged it (`batch_info` the real token
             # count routing reads), under the decode context the head reads.
-            ubatch_slices = self._bucket_ubatches(bs, max_q_len)
+            ubatch_slices = self._bucket_ubatches(bs, q_len)
+            step_kwargs = {"rows": B} if rows_by_capacity else {}
             attn_metadata, context = build_step(
-                bs=bs, decode_ubatch_slices=ubatch_slices
+                bs=bs,
+                max_q_len=q_len,
+                decode_ubatch_slices=ubatch_slices,
+                **step_kwargs,
             )
             self.running_tokens_per_dp_rank.fill(B)
             set_forward_context(
@@ -5754,23 +6096,47 @@ class ModelRunner:
             median_ms = times_ms[len(times_ms) // 2]
             if median_ms <= 0:
                 continue
-            token_points.append(B)
-            sps_points.append(1000.0 / median_ms)  # steps per second
+            samples.setdefault(B, []).append(1000.0 / median_ms)  # steps/sec
+            timed.append((bs, B, round(median_ms, 4)))
         reset_forward_context()
+        if verify_scheduler.step_log is not None:
+            verify_scheduler.step_log.calibration(timed)
 
-        if not token_points:
+        if not samples:
             logger.warning("DSpark SPS calibration found no timeable graphs.")
             return
+        token_points = sorted(samples)
+        sps_points = [sum(samples[B]) / len(samples[B]) for B in token_points]
 
-        max_b = self.config.max_num_seqs * max_q_len
-        sps_table = build_sps_table(token_points, sps_points, max_b).to(self.device)
+        max_b = self.config.max_num_seqs * full_q
+        if rows_by_capacity:
+            # A ragged step of B tokens replays the recording that holds them
+            # at its own number of requests (`ragged_graph_rows`), so its cost
+            # steps with B at each request count: one table per count.
+            step_ms = capacity_step_ms(
+                {(bs, rows): ms for bs, rows, ms in timed},
+                sorted({bs for bs, _, _ in timed}),
+                full_q,
+                self.config.max_num_seqs,
+            )
+            sps_table = torch.from_numpy(1000.0 / step_ms).float().to(self.device)
+        else:
+            sps_table = build_sps_table(token_points, sps_points, max_b).to(self.device)
+        # Each rank timed its own replays, and the query length the schedule
+        # reads off the table picks the graph every rank replays: all take
+        # rank 0's.
+        sps_table = get_tp_group().broadcast(sps_table, src=0)
         verify_scheduler.sps_table = sps_table
+        one_request = sps_table[1] if sps_table.ndim == 2 else sps_table
         logger.info(
-            "DSpark SPS calibrated over %d points (B=%d..%d), table size %d.",
+            "DSpark SPS calibrated over %d points (B=%d..%d), table shape %s; "
+            "a step of B=1..%d tokens takes %s ms.",
             len(token_points),
             token_points[0],
             token_points[-1],
-            sps_table.numel(),
+            tuple(sps_table.shape),
+            full_q,
+            [round(1000.0 / s, 2) for s in one_request[1 : full_q + 1].tolist()],
         )
 
 

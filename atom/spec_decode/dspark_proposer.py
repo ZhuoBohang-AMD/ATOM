@@ -1039,9 +1039,11 @@ class DSparkProposer(Drafter):
         # keep full-width drafts until they produce a decode proposal.
         first = attn_metadata.num_prefill_seqs if attn_metadata.is_mixed else 0
         confidence = confidence[first:scheduled_bs, :width]
-        self.verify_scheduler.set_last_ell(
-            self.verify_scheduler.compute_ell(confidence)
-        )
+        verify_scheduler = self.verify_scheduler
+        if verify_scheduler.full_length_wins(confidence.shape[0], width):
+            verify_scheduler.skip_ell(confidence)
+            return
+        verify_scheduler.set_last_ell(verify_scheduler.compute_ell(confidence))
 
     # ---- separate-draft-model path (Kimi-K3) --------------------------------
 

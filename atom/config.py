@@ -1834,14 +1834,40 @@ class DSparkConfig:
         verify length ell_r (paper Algorithm 1) + variable-length verification.
       - ragged: per-request ragged verify (§5.2 avoid-padding); each decode seq
         forwards its own ell_r+1 tokens (no batch-level q padding).
-      - ragged_graph_sizes: comma-separated per-seq CUDA-graph query-length
-        buckets to capture for the ragged path (e.g. "1,3,6" or "8").
+      - ragged_graph_sizes: comma-separated query lengths q; the ragged path
+        records FULL decode graphs of ``bs`` requests at ``bs * q`` rows for
+        each (e.g. "1,3,6" or "8"), and a ragged step packs its tokens into
+        the fewest recorded rows that hold them.
+      - ragged_row_step: finer rows for the ragged path, in tokens: every
+        ``bs + k * ragged_row_step`` rows below the full length's are recorded
+        too, at capture sizes ``bs`` above the step. 0 records ``bs * q``
+        alone. Only where the backend packs a ragged step into FULL graphs
+        (`AttentionMetadataBuilder.decode_rows_by_capacity`).
+      - ragged_boundary: a decode step whose requests all ran the decode step
+        before it -- some of that step's requests finished, or the order
+        changed -- runs ragged too. Off, only a step of the previous step's
+        requests in their order does, and every other one verifies at full
+        length. A step after a prefill-only forward, or one a new request
+        joins, verifies at full length either way.
       - q_buckets: CUDA-graph query-length buckets for the (older) batch-uniform
         q-bucket verify path (independent of the ragged path).
       - disable_sps_calib: skip automatic SPS calibration (replays captured
         graphs at warmup). Without an explicit profile, use the synthetic stub.
       - calibration_profile: JSON file containing model/runtime-bound SPS and
         STS measurements. Takes precedence over automatic calibration.
+      - scheduler_search: how the prefix scheduler picks the number of drafts
+        to admit. "early_stop" stops at the first drop of the predicted
+        throughput; "global" takes its maximum over every count, which is what
+        a measured (stepped, non-monotone) SPS table needs.
+      - step_log: measurement aid. Path of a JSONL file rank 0 appends one
+        record per forward to (verify lengths, accepted counts, step time,
+        and each draft's confidences). Copies the confidences synchronously,
+        so not for throughput runs.
+      - device_alloc: a ragged step keeps the shape and the total drafts the
+        host set from older drafts' lengths, and the device splits those
+        drafts among its requests by the confidences of the drafts it verifies
+        (`atom.spec_decode.dspark_device_alloc`). Needs ``ragged``, FULL
+        graphs and a backend that rewrites its decode rows on the device.
       - draft_window_state: keep a sliding-window draft's KV (MiniMax-M3.1's)
         as one ring per request, held as per-request state, instead of pages
         beside the target's (`atom/spec_decode/draft_window.py`). Both sides of
@@ -1851,10 +1877,15 @@ class DSparkConfig:
     confidence_schedule: bool = False
     ragged: bool = False
     ragged_graph_sizes: str = ""
+    ragged_row_step: int = 0
+    ragged_boundary: bool = False
     q_buckets: str = ""
     disable_sps_calib: bool = False
     # Explicit offline measurements; compatibility is checked before use.
     calibration_profile: str | None = None
+    scheduler_search: str = "early_stop"
+    step_log: str | None = None
+    device_alloc: bool = False
     # Native V4.1 draft attention: fp8 reads MXFP8 windows with OPUS A8W8;
     # auto retains the existing BF16 path, independently of target CSA precision.
     draft_kv_dtype: str = "auto"
@@ -1870,6 +1901,29 @@ class DSparkConfig:
         ):
             raise ValueError(
                 "DSpark calibration_profile requires a path and confidence_schedule=True"
+            )
+        if self.scheduler_search not in ("early_stop", "global"):
+            raise ValueError("DSpark scheduler_search must be early_stop or global")
+        if (
+            not isinstance(self.ragged_row_step, int)
+            or isinstance(self.ragged_row_step, bool)
+            or self.ragged_row_step < 0
+            or (self.ragged_row_step and not self.ragged)
+        ):
+            raise ValueError(
+                "DSpark ragged_row_step must be a non-negative int, and needs ragged"
+            )
+        if self.ragged_boundary and not self.ragged:
+            raise ValueError("DSpark ragged_boundary needs ragged")
+        if self.step_log is not None and not self.confidence_schedule:
+            raise ValueError("DSpark step_log requires confidence_schedule=True")
+        if self.step_log is not None and (
+            not isinstance(self.step_log, str) or not self.step_log
+        ):
+            raise ValueError("DSpark step_log requires a path")
+        if self.device_alloc and not (self.confidence_schedule and self.ragged):
+            raise ValueError(
+                "DSpark device_alloc requires confidence_schedule and ragged"
             )
 
     def validate_draft_kv(self, config):

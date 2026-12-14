@@ -156,17 +156,17 @@ def test_forcing_eager_changes_the_dispatch_and_not_the_batch():
 def test_a_width_nothing_recorded_declines_the_graph_and_not_the_batch():
     """Fitting the ladder settles only half of the lookup.
 
-    A recording is keyed by its request bucket, `(running_bs, draft_num)`. A
-    P/D prefill producer owns a drafter, so capture holds only the
-    draft_num=mtp_k buckets, while the scheduler never speculates for it and
+    A recording is keyed by its request bucket, `(running_bs, rows)`. A
+    P/D prefill producer owns a drafter, so capture holds only buckets of
+    mtp_k + 1 rows a request, while the scheduler never speculates for it and
     it decodes with no draft. Replaying on
     batch eligibility alone would claim a key nobody recorded. The batch is
     the same either way: this is the dispatch question, asked separately.
     """
-    producer = _decide(_batch(seqs=8, q=1), graph_shapes={(8, 3)})
+    producer = _decide(_batch(seqs=8, q=1), graph_shapes={(8, 32)})
     assert not producer.use_cudagraph and producer.running_bs == 8
 
-    recorded = _decide(_batch(seqs=8, q=1), graph_shapes={(8, 0)})
+    recorded = _decide(_batch(seqs=8, q=1), graph_shapes={(8, 8)})
     assert recorded.use_cudagraph and recorded.running_bs == 8
 
 
@@ -186,13 +186,13 @@ def test_declining_a_graph_the_ladder_offered_is_reported_once(monkeypatch):
     logger = mock.Mock()
     monkeypatch.setattr(forward_context, "_logger", logger)
 
-    _decide(_batch(seqs=8, q=1), graph_shapes={(8, 0)})
-    _decide(_batch(seqs=8, q=1), graph_shapes={(8, 3)}, enforce_eager=True)
-    _decide(_batch(seqs=3, tokens=900, prefill_tokens=900), graph_shapes={(8, 3)})
+    _decide(_batch(seqs=8, q=1), graph_shapes={(8, 8)})
+    _decide(_batch(seqs=8, q=1), graph_shapes={(8, 32)}, enforce_eager=True)
+    _decide(_batch(seqs=3, tokens=900, prefill_tokens=900), graph_shapes={(8, 32)})
     logger.warning.assert_not_called()
 
     for _ in range(3):
-        _decide(_batch(seqs=8, q=1), graph_shapes={(8, 3)})
+        _decide(_batch(seqs=8, q=1), graph_shapes={(8, 32)})
     logger.warning.assert_called_once()
 
 

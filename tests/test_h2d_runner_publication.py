@@ -41,6 +41,7 @@ def runner_with_buffers(monkeypatch, pp_size=1, speculative=False, builder_cls=N
     runner.use_mrope = True
     runner.enforce_eager = True
     runner.tbo_decode_graphs = False
+    runner.dspark_decode_rows = None
     runner.running_tokens_per_dp_rank = np.zeros(1, dtype=np.int32)
     runner.tokenID_processor = tokenIDProcessor(runner, 64)
     if speculative:
