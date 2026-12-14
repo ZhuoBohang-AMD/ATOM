@@ -11,6 +11,7 @@ import torch
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
+from atom.utils import envs
 
 
 def _model_file_digests(model: Path) -> dict[str, str]:
@@ -37,9 +38,10 @@ def _model_file_digests(model: Path) -> dict[str, str]:
 def calibration_identity(config, device):
     spec = config.speculative_config
     draft_dtype = spec.draft_kv_dtype if spec is not None else config.kv_cache_dtype
+    # `--model` may be a hub id: hash the snapshot it resolves to.
+    model = Path(local_model_dir(config.model))
     identity = {
-        # `--model` may be a hub id: hash the snapshot it resolves to.
-        "model_files": _model_file_digests(Path(local_model_dir(config.model))),
+        "model_files": _model_file_digests(model),
         "model_type": config.hf_config.model_type,
         "tensor_parallel_size": config.tensor_parallel_size,
         "kv_cache_dtype": config.kv_cache_dtype,
@@ -53,6 +55,17 @@ def calibration_identity(config, device):
     # still match.
     if draft_dtype != config.kv_cache_dtype:
         identity["draft_kv_cache_dtype"] = draft_dtype
+    # A draft checkpoint of its own: the confidences the STS temperatures
+    # calibrate, and the drafting a step's time includes, are that draft's.
+    draft = getattr(spec, "model", None) if spec is not None else None
+    if draft:
+        draft = Path(local_model_dir(draft))
+        if draft.resolve() != model.resolve():
+            identity["draft_model_files"] = _model_file_digests(draft)
+    # The probability-ratio rule accepts other drafts than exact match does;
+    # exact match, which profiles before it was a choice measured, is omitted.
+    if envs.ATOM_SPEC_LOSSLESS_SAMPLING:
+        identity["acceptance"] = "probability_ratio"
     if config.hf_config.model_type == "deepseek_v41_text":
         # Before this option existed, even FP8 windows were decoded to BF16.
         # Omit that default so already measured profiles keep matching.

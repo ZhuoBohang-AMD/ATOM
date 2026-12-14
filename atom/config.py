@@ -1856,9 +1856,9 @@ class DSparkConfig:
       - calibration_profile: JSON file containing model/runtime-bound SPS and
         STS measurements. Takes precedence over automatic calibration.
       - scheduler_search: how the prefix scheduler picks the number of drafts
-        to admit. "early_stop" stops at the first drop of the predicted
-        throughput; "global" takes its maximum over every count, which is what
-        a measured (stepped, non-monotone) SPS table needs.
+        to admit. "global" takes the predicted throughput's maximum over every
+        count, which is what a measured (stepped, non-monotone) SPS table
+        needs; "early_stop" stops at its first drop (paper Algorithm 1).
       - step_log: measurement aid. Path of a JSONL file rank 0 appends one
         record per forward to (verify lengths, accepted counts, step time,
         and each draft's confidences). Copies the confidences synchronously,
@@ -1883,7 +1883,7 @@ class DSparkConfig:
     disable_sps_calib: bool = False
     # Explicit offline measurements; compatibility is checked before use.
     calibration_profile: str | None = None
-    scheduler_search: str = "early_stop"
+    scheduler_search: str = "global"
     step_log: str | None = None
     device_alloc: bool = False
     # Native V4.1 draft attention: fp8 reads MXFP8 windows with OPUS A8W8;

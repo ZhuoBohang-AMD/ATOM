@@ -136,6 +136,49 @@ def test_identity_of_a_hub_id_is_its_snapshots(tmp_path, monkeypatch, index):
     assert expected in local["model_files"]
 
 
+def test_a_draft_of_its_own_and_the_ratio_rule_join_the_identity(tmp_path, monkeypatch):
+    """Two drafts differ in their confidences and their step times, and the two
+    accept rules in the drafts they accept: a profile measured with one serves
+    neither other. A draft in the target's checkpoint, and exact match, leave
+    the identity as it was."""
+    target, draft, other = (tmp_path / name for name in ("target", "draft", "other"))
+    target.mkdir()
+    for path, text in ((draft, '{"a": 1}'), (other, '{"a": 2}')):
+        path.mkdir()
+        (path / "config.json").write_text(text)
+        (path / "model.safetensors.index.json").write_text("{}")
+    monkeypatch.delenv("ATOM_SPEC_LOSSLESS_SAMPLING", raising=False)
+
+    def identity(draft_model):
+        spec = SimpleNamespace(draft_kv_dtype="fp8", model=draft_model)
+        return identity_of(target, monkeypatch, speculative_config=spec)
+
+    def digest(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    bare = identity_of(target, monkeypatch)
+    assert identity(None) == identity(str(target)) == bare
+    own = identity(str(draft))
+    assert own == {
+        **bare,
+        "draft_model_files": {
+            "config.json": digest('{"a": 1}'),
+            "model.safetensors.index.json": digest("{}"),
+        },
+    }
+    assert identity(str(other)) != own
+    with pytest.raises(ValueError, match="model/hardware/runtime"):
+        validate_calibration({**profile(), "identity": bare}, own, width=5, max_batch=4)
+
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    ratio = identity(str(draft))
+    assert ratio == {**own, "acceptance": "probability_ratio"}
+    with pytest.raises(ValueError, match="model/hardware/runtime"):
+        validate_calibration(
+            {**profile(), "identity": own}, ratio, width=5, max_batch=4
+        )
+
+
 @pytest.fixture
 def a8w4_runtime(monkeypatch):
     """Import the real boundary, stubbing only the external AITER capability API."""

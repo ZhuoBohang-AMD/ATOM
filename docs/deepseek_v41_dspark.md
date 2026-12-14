@@ -115,14 +115,19 @@ rows to target-forward throughput, aggregated from max-rank CUDA-event medians
 and converted to a conservative monotone latency envelope before interpolation.
 This one-dimensional cost model does not capture context or routing variation.
 
-Loading validates the config and index-file hashes, model type, TP size, cache
-types, expert backend, graph setting, GPU name and Torch/HIP versions, plus
-proposal width, batch coverage, positive finite temperatures and a non-increasing
-SPS table. Those hashes identify checkpoint metadata, not every weight byte.
+Loading validates the config and index-file hashes (the draft's too, where it
+has a checkpoint of its own), model type, TP size, cache types, expert backend,
+graph setting, GPU name and Torch/HIP versions, the probability-ratio accept
+rule (`ATOM_SPEC_LOSSLESS_SAMPLING`), plus proposal width, batch coverage,
+positive finite temperatures, and under `scheduler_search="early_stop"` a
+non-increasing SPS table. Those hashes identify checkpoint metadata, not every
+weight byte.
 Recalibrate after a model or runtime change, or for a materially different
 workload; a profile is an optional deployment artifact, not a model default.
 
-The offline fitting harness is not shipped with the repository. Supply a profile
+`python -m atom.spec_decode.dspark_calibrate capacity-profile` fits a profile
+from a deployment's step log (`step_log`) and its startup SPS calibration; it
+has been run on Kimi-K3.1 and MiniMax-M3.1, not on V4.1. Supply a profile
 calibrated for the intended deployment and keep requests within its batch and
 query coverage.
 

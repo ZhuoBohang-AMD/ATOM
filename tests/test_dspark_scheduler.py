@@ -1236,10 +1236,10 @@ def test_global_search_still_truncates_when_the_table_says_so():
 def test_scheduler_search_is_validated():
     from atom.config import DSparkConfig
 
-    assert DSparkConfig().scheduler_search == "early_stop"
+    assert DSparkConfig().scheduler_search == "global"
     assert (
-        DSparkConfig(confidence_schedule=True, scheduler_search="global")
-    ).scheduler_search == "global"
+        DSparkConfig(confidence_schedule=True, scheduler_search="early_stop")
+    ).scheduler_search == "early_stop"
     with pytest.raises(ValueError, match="scheduler_search"):
         DSparkConfig(scheduler_search="argmax")
     with pytest.raises(ValueError, match="confidence_schedule"):

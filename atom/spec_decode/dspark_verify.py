@@ -80,7 +80,7 @@ class VerifyScheduler:
 
     # What `__init__` reads off the DSpark config, at the values that config
     # defaults to.
-    early_stop = True
+    early_stop = False
     step_log = None
     _last_confidence: torch.Tensor | None = None
     device_alloc = False
@@ -112,7 +112,7 @@ class VerifyScheduler:
         # first local one. Lossless for the reason `_ELL_GENERATION` gives: the
         # length a block is verified at was computed from older drafts.
         self.early_stop = (
-            getattr(runner.config.dspark, "scheduler_search", "early_stop") != "global"
+            getattr(runner.config.dspark, "scheduler_search", "global") != "global"
         )
         if not self.early_stop:
             require_ell_from_older_drafts()
