@@ -435,7 +435,64 @@ def test_finer_rows_follow_every_size_s_earlier_rows():
 # ----------------------------------------------------------------------------
 
 
+def _kimi_builder(*, sparse=(True, True), dcp=8, replayssm=True, draft_dense=True):
+    from atom.model_ops.attention_mla import MLAAttention
+
+    def impl(layer_num, is_sparse):
+        layer = MLAAttention.__new__(MLAAttention)
+        layer.layer_num = layer_num
+        layer.is_sparse_mla = is_sparse
+        return SimpleNamespace(impl=layer)
+
+    target = {f"layer{i}": impl(i, s) for i, s in enumerate(sparse)}
+    # A drafter's layers are numbered past the target's and run apart.
+    target["draft"] = impl(len(sparse), not draft_dense)
+    target["norm"] = SimpleNamespace()
+    return SimpleNamespace(
+        is_sparse=any(sparse),
+        dcp_world_size=dcp,
+        replayssm=replayssm,
+        model_runner=SimpleNamespace(
+            config=SimpleNamespace(
+                hf_config=SimpleNamespace(num_hidden_layers=len(sparse)),
+                compilation_config=SimpleNamespace(static_forward_context=target),
+            )
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({}, True),
+        ({"dcp": 1}, False),  # the indexer's decode tiles rows at q
+        ({"replayssm": False}, False),
+        ({"sparse": (True, False)}, False),  # a dense layer's plan is uniform
+    ],
+)
+def test_kimi_takes_rows_by_capacity_only_where_audited(kwargs, expected):
+    from atom.model_ops.attentions.kimi_mla_gdn_attn import (
+        KimiAiterMLAGDNMetadataBuilder,
+    )
+
+    builder = _kimi_builder(**kwargs)
+    assert KimiAiterMLAGDNMetadataBuilder.decode_rows_by_capacity(builder) is expected
+
+
 def test_no_other_backend_does():
     from atom.model_ops.attentions.backends import AttentionMetadataBuilder
 
     assert AttentionMetadataBuilder.decode_rows_by_capacity(SimpleNamespace()) is False
+
+
+def test_kimi_s_capture_builder_takes_rows():
+    import inspect
+
+    from atom.model_ops.attentions.kimi_mla_gdn_attn import (
+        KimiAiterMLAGDNMetadataBuilder,
+    )
+
+    params = inspect.signature(
+        KimiAiterMLAGDNMetadataBuilder.build_for_cudagraph_capture
+    ).parameters
+    assert {"rows", "max_q_len"} <= params.keys()

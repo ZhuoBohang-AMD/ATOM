@@ -324,10 +324,10 @@ def sparse_attn_indexer(
         dcp_decode_candidate_exchange_fused(
             attn_metadata,
             # The running rows, padding included: every DCP rank exchanges the
-            # same shape, an idle one too.
-            q_quant[: context.running_tokens].reshape(
-                context.running_bs, -1, *q_quant.shape[1:]
-            ),
+            # same shape, an idle one too. A row a query token, as the exchange
+            # scores them -- a ragged decode's rows are no multiple of its
+            # requests.
+            q_quant[: context.running_tokens].unsqueeze(1),
             kv_cache if indexer_fp4 else kv_cache.unsqueeze(-2),
             weights_mqa,
             get_dcp_rank(),

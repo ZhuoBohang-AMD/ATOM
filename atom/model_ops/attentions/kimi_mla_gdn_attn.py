@@ -7,6 +7,7 @@ import numpy as np
 import torch
 from aiter.dist.parallel_state import get_tp_group
 
+from atom.distributed.dcp_layout import dcp_local_index, dcp_owner_rank
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.state_runtime import StateTransfer, midstep_rerun_rows
 from atom.model_ops.attention_mla import MLAAttention
@@ -30,8 +31,16 @@ from .backends import AttentionBackend
 from .gdn_attn import LINEAR_STATE_ROWS, GDNStateMixin, slot_indexed_caches
 from .pool_layout.page_unit_geometry import PageUnitGeometryMixin
 from .pool_layout.sub_pool_spec import SubPoolSpec, page_pool, state_pool
+from .token_layout.decode import decode_positions
 from .token_layout.slots import slot_mapping
 from .triton_mla import TritonMLAMetadataBuilder
+
+# A device-allocated DSpark step's whole spans (`supports_device_alloc`).
+_DSPARK_FULL_SPANS = (
+    "dspark_full_context_lens",
+    "dspark_full_slots",
+    "dspark_full_draft_slots",
+)
 
 # A scratch slot is held from scheduling until the batch after its forward has
 # issued the store, so two steps' checkpoints are out at once.
@@ -979,17 +988,196 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             buf.np[:n] = -1
         group.set_count(buf, rows)
 
-    def build_for_cudagraph_capture(self, bs: int, *, decode_ubatch_slices=None):
+    def build_for_cudagraph_capture(
+        self,
+        bs: int,
+        max_q_len: int | None = None,
+        *,
+        rows: int | None = None,
+        decode_ubatch_slices=None,
+    ):
         attn_metadata, context = super().build_for_cudagraph_capture(
-            bs, decode_ubatch_slices=decode_ubatch_slices
+            bs, max_q_len, rows=rows, decode_ubatch_slices=decode_ubatch_slices
         )
-        attn_metadata.gdn_metadata = self._build_gdn_capture_metadata(bs)
+        attn_metadata.gdn_metadata = self._build_gdn_capture_metadata(
+            bs, attn_metadata.max_seqlen_q, rows
+        )
         return attn_metadata, context
 
 
 class KimiAiterMLAGDNMetadataBuilder(_KimiMLAGDNCommon, AiterMLAMetadataBuilder):
+    def __init__(self, model_runner):
+        super().__init__(model_runner)
+        config = model_runner.config
+        if getattr(getattr(config, "dspark", None), "device_alloc", False):
+            # What `dspark_device_alloc.mla_dcp_decode_rows` lays a
+            # device-allocated step out from: each decode request's context
+            # with its whole draft span, and the span's KV slots, request-major
+            # -- this rank's, and the draft's own where it keeps them.
+            full_q = config.speculative_config.num_speculative_tokens + 1
+            spans = {
+                "dspark_full_context_lens": CpuGpuBuffer(
+                    self.max_bs,
+                    publication_group="seq_metadata",
+                    dtype=torch.int32,
+                    device=self.device,
+                ),
+                "dspark_full_slots": CpuGpuBuffer(
+                    self.max_bs * full_q,
+                    publication_group="seq_metadata",
+                    dtype=torch.int64,
+                    device=self.device,
+                ),
+            }
+            if "draft_ctx_slots" in model_runner.forward_vars:
+                spans["dspark_full_draft_slots"] = CpuGpuBuffer(
+                    self.max_bs * full_q,
+                    publication_group="seq_metadata",
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+            model_runner.forward_vars.update(spans)
+
+    def h2d_group_members(self) -> dict[str, tuple[str, ...]]:
+        members = super().h2d_group_members()
+        var = self.model_runner.forward_vars
+        members["decode_metadata"] += tuple(
+            name for name in _DSPARK_FULL_SPANS if name in var
+        )
+        return members
+
+    def supports_device_alloc(self) -> bool:
+        """Kimi's rows by request (`decode_rows_by_capacity`) at a key a page,
+        with a token-granular indexer reading its request's context, without
+        MRoPE or shuffled KV: `finish_decode` lays the step out again from the
+        full spans `stage_decode` staged (`mla_dcp_decode_rows`)."""
+        return (
+            self.decode_rows_by_capacity()
+            and self.block_size == 1
+            and self.index_kpool == 1
+            and not self._decode_reads_row_ends()
+            and not self.kv_shuffled
+            and "dspark_full_slots" in self.model_runner.forward_vars
+            and not getattr(self.model_runner, "use_mrope", False)
+        )
+
+    def stage_decode(self, batch, running_bs, running_tokens, max_seqlen_q, group):
+        built = super().stage_decode(
+            batch, running_bs, running_tokens, max_seqlen_q, group
+        )
+        if getattr(self.model_runner, "dspark_device_step", None) is not None:
+            built[0].max_seqlen_k = self._stage_full_spans(batch, group)
+        return built
+
+    def _stage_full_spans(self, batch, group) -> int:
+        """Stage each decode request at its whole draft span: its context, and
+        its span's KV slots by the step's own expressions (after
+        `prepare_block_tables`) -- this rank's (`_dcp_round_robin_slot`) and the
+        draft's (`_stage_draft_ctx_slots`). Returns the longest context."""
+        var = self.model_runner.forward_vars
+        scheduled_bs = batch.total_seqs_num_decode
+        full_q = batch.num_spec_step + 1
+        rows = scheduled_bs * full_q
+        context_lens = self.model_runner.tokenID_processor.verify_ctx_lens(
+            np.asarray(batch.context_lens, dtype=np.int32)
+        )
+        lengths = np.full(scheduled_bs, full_q, dtype=np.int32)
+        positions = decode_positions(
+            context_lens, lengths, np.arange(scheduled_bs + 1, dtype=np.int32) * full_q
+        )
+        tables = var["block_tables"].np
+        page = self.model_runner.block_size
+        width = self.dcp_world_size
+        interleave = self.cp_kv_cache_interleave_size
+        pages = tables[
+            np.repeat(np.arange(scheduled_bs), full_q), positions // (page * width)
+        ].astype(np.int64)
+        slots = pages * page + dcp_local_index(positions, width, interleave) % page
+        owned = dcp_owner_rank(positions, width, interleave) == self.dcp_rank
+        var["dspark_full_slots"].np[:rows] = np.where(owned, slots, -1)
+        var["dspark_full_context_lens"].np[:scheduled_bs] = context_lens
+        counts = {"dspark_full_slots": rows, "dspark_full_context_lens": scheduled_bs}
+        if "dspark_full_draft_slots" in var:
+            out = var["dspark_full_draft_slots"].np[:rows]
+            if self.ring_planner is not None:
+                self.ring_planner.span_slots(batch, positions, lengths, out)
+            else:
+                slot_mapping(
+                    positions,
+                    lengths,
+                    tables,
+                    self.model_runner.draft_kv_builder.kv_pool.entry_tokens,
+                    out=out,
+                    scratch=self.token_axis_scratch,
+                )
+            counts["dspark_full_draft_slots"] = rows
+        group.set_counts(counts)
+        return int(context_lens.max(initial=0))
+
+    def finish_decode(
+        self, batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
+    ) -> None:
+        step = getattr(self.model_runner, "dspark_device_step", None)
+        if step is not None:
+            from atom.spec_decode.dspark_device_alloc import mla_dcp_decode_rows
+
+            var = self.model_runner.forward_vars
+
+            def gpu(name):
+                return var[name].gpu if name in var else None
+
+            mla_dcp_decode_rows(
+                step.lens,
+                var["cu_seqlens_q"].gpu,
+                running_bs,
+                running_tokens,
+                step.full_q,
+                full_context_lens=var["dspark_full_context_lens"].gpu,
+                full_slots=var["dspark_full_slots"].gpu,
+                positions=var["positions"].gpu,
+                slot_mapping=var["slot_mapping"].gpu,
+                context_lens=var["context_lens"].gpu,
+                kv_indptr=var["kv_indptr"].gpu,
+                g_kv_indptr=var["g_kv_indptr"].gpu,
+                dcp_local_context_lens=(
+                    var["dcp_local_context_lens"].gpu
+                    if self._publishes_dcp_local_lens
+                    else None
+                ),
+                sparse_kv_indptr=var["sparse_kv_indptr"].gpu,
+                index_topk=self.index_topk,
+                full_draft_slots=gpu("dspark_full_draft_slots"),
+                draft_ctx_slots=gpu("draft_ctx_slots"),
+                dcp_size=self.dcp_world_size,
+                dcp_rank=self.dcp_rank,
+                interleave=self.cp_kv_cache_interleave_size,
+            )
+        super().finish_decode(
+            batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
+        )
+
     def _supports_dcp_index_staging(self) -> bool:
         return False
+
+    def decode_rows_by_capacity(self) -> bool:
+        """Under DCP with every target MLA layer sparse and ReplaySSM on. A
+        sparse verify runs one query row per token (`sparse_cu_seqlens_q`),
+        its DSA indexer scores per token in the DCP exchange, and ReplaySSM
+        KDA reads each request's rows off `cu_seqlens_q` with the full verify
+        length as its bound. Without DCP the indexer's decode lays a request
+        out ``next_n = q`` rows apart, and a dense layer's persistent plan is
+        built uniform in q (`uni_seqlen_qo`)."""
+        if not (self.is_sparse and self.dcp_world_size > 1 and self.replayssm):
+            return False
+        config = self.model_runner.config
+        target_layers = config.hf_config.num_hidden_layers
+        target_mla = [
+            impl
+            for module in config.compilation_config.static_forward_context.values()
+            if isinstance(impl := getattr(module, "impl", None), MLAAttention)
+            and impl.layer_num < target_layers
+        ]
+        return bool(target_mla) and all(impl.is_sparse_mla for impl in target_mla)
 
 
 class KimiTritonMLAGDNMetadataBuilder(_KimiMLAGDNCommon, TritonMLAMetadataBuilder):

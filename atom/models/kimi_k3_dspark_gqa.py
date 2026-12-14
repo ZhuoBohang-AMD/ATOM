@@ -32,6 +32,8 @@ trained on the target's running prefix, as the MLA draft is. Its K/V lives in
 a per-request window ring in the target's KDA state slot
 (`dspark_window_ring`), not in this paged pool, and each block row reads
 its window from the ring as its own `unified_attention` sequence, q in bf16.
+Under a confidence-scheduled verify its confidence head is loaded and read
+(`head_and_sample`).
 
 The draft stays out of the DCP group: it is plain TP and needs no LSE merge.
 It still rides the target's block ids, and under DCP one id addresses
@@ -68,6 +70,7 @@ from atom.model_ops.linear import (
 )
 from atom.models.dspark_draft import (
     AllocationCap,
+    DSparkConfidenceHead,
     DSparkDraftModel,
     DSparkGQADecoderLayer,
     KVCacheBinding,
@@ -307,6 +310,24 @@ def _check_rope_covers(max_model_len: int, rope_rows: int) -> None:
         )
 
 
+def _reads_confidence_head(draft_cls, config, dspark_config) -> bool:
+    """Whether the draft loads its confidence head and returns confidence.
+
+    Only the speculators checkpoint's head (`KimiK3DSparkGQASWA`), which
+    speculators trains on position k's accept rate 1 - TV(q, p) from
+    [h_k ; W1[x_{k-1}]], h_k the hidden the LM head reads: the conditional
+    probability `VerifyScheduler` takes. SpecForge's head is SGLang's, a
+    contract this draft does not read. Only a confidence-scheduled verify
+    reads it at all.
+    """
+    return (
+        draft_cls.speculators_confidence_head
+        and bool(getattr(config, "enable_confidence_head", False))
+        and bool(getattr(config, "confidence_head_with_markov", False))
+        and bool(dspark_config.confidence_schedule)
+    )
+
+
 class KimiK3DSparkGQA(DSparkDraftModel):
     """The Kimi-K3 DSpark GQA draft (the RadixArk SpecForge DFlash checkpoint).
 
@@ -337,9 +358,11 @@ class KimiK3DSparkGQA(DSparkDraftModel):
     # their names.
     weights_mapper = WeightsMapper(orig_to_new_prefix={"norm.": "final_norm."})
 
-    # confidence_head predicts a per-position accept probability and is used at
-    # training time (and by SGLang for adaptive block length); ATOM runs a fixed
-    # block, so it is never read. embed_tokens / lm_head are the target's.
+    # confidence_head predicts a per-position accept probability. Only the
+    # speculators checkpoint's is read, and only by a confidence-scheduled
+    # verify, which then drops it from this list (`__init__`). embed_tokens /
+    # lm_head are the target's.
+    speculators_confidence_head = False
     skip_weight_prefixes: ClassVar[list[str]] = [
         "confidence_head.",
         "embed_tokens.",
@@ -388,6 +411,14 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         )
         _check_rope_covers(int(atom_config.max_model_len), self._rope_max_row + 1)
         self.init_block_fields(config)
+        self.confidence_head = None
+        if _reads_confidence_head(type(self), config, atom_config.dspark):
+            self.confidence_head = DSparkConfidenceHead(
+                self.hidden_size, self.markov_head.rank, bias=True
+            )
+            self.skip_weight_prefixes = [
+                p for p in type(self).skip_weight_prefixes if p != "confidence_head."
+            ]
 
         # Bound by `share_with_target`.
         self.embed_tokens = None
@@ -523,6 +554,22 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         # anyway (`_check_rope_covers`).
         return positions.clamp(max=self._rope_max_row)
 
+    def head_and_sample(self, out, anchor_ids, num_draft, *, greedy=False):
+        draft_ids, _ = super().head_and_sample(
+            out, anchor_ids, num_draft, greedy=greedy
+        )
+        if self.confidence_head is None:
+            return draft_ids, None
+        # Position k's previous token is the anchor, then the drafts before it.
+        # The sampled block does not return their W1 rows, so they are gathered
+        # after it.
+        prev_ids = torch.cat([anchor_ids[:, None], draft_ids[:, :-1]], dim=1)
+        confidence = self.confidence_head(
+            out.view(anchor_ids.shape[0], num_draft, -1),
+            self.markov_head.markov_w1(prev_ids),
+        )
+        return draft_ids, confidence
+
 
 class KimiK3DSparkGQASWAAttention(KimiK3DSparkGQAAttention):
     """A causal sliding-window layer: each block row attends the last
@@ -555,6 +602,7 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
     """
 
     decoder_layer_cls = KimiK3DSparkGQASWADecoderLayer
+    speculators_confidence_head = True
     # Trained on vLLM's default Kimi-K3 aux capture (`prefix_only`), the
     # running prefix the generic tap reconstructs, not on the aggregate the
     # RadixArk checkpoint reads.

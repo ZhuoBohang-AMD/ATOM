@@ -307,6 +307,23 @@ class WindowRingPlanner:
             "cu": cu,
         }
 
+    def span_slots(self, batch, positions, lengths, out) -> None:
+        """Each decode request's whole draft span's ring slots, request-major:
+        what `stage` writes for whichever prefix of it the device keeps
+        (DSpark ``device_alloc``). A decode writes every token it forwards."""
+        written = ring_ctx_slots(
+            positions,
+            lengths,
+            DraftWindow.request_slots(batch, len(lengths)),
+            self.ring.draft_window,
+            out,
+        )
+        if written is not None:
+            raise RuntimeError(
+                "DSpark window ring: a draft span longer than the ring "
+                f"({self.ring.ring_tokens} tokens)"
+            )
+
     def plan_checkpoints(self, found) -> None:
         """Add a midstep image's window to this step's plan."""
         if self._plan is None:

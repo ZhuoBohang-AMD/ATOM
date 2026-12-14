@@ -350,6 +350,339 @@ def test_rewrite_on_the_device_equals_the_host_build_and_never_waits_for_it():
         torch.cuda.set_sync_debug_mode("default")
 
 
+# ----------------------------------------------------------------------------
+# Kimi: an MLA decode under decode context parallelism, a key a page
+# ----------------------------------------------------------------------------
+
+KIMI_PAGE = 4
+INDEX_TOPK = 64
+# What `verify_ctx_lens` takes off `batch.context_lens` (deferred output).
+DEFERRED = 2
+
+
+def _kimi_ring_planner():
+    """The released draft's window ring (`dspark_window_ring`), which keeps
+    the draft's context KV in the request's state slot, not in a pool."""
+    from atom.spec_decode.draft_window import DraftWindow
+    from atom.spec_decode.dspark_window_ring import DSparkWindowRing, WindowRingPlanner
+
+    window = DraftWindow(window=16, read_page=4, lookahead=2 * WIDTH, block_size=4)
+    return WindowRingPlanner(
+        DSparkWindowRing(
+            layers=1,
+            kv_heads=1,
+            head_dim=1,
+            draft_window=window,
+            kv_dtype=torch.float32,
+        )
+    )
+
+
+def _kimi_batch(full_ctx):
+    """A decode batch of ``len(full_ctx)`` requests, each in a state slot."""
+    bs = len(full_ctx)
+    return SimpleNamespace(
+        total_seqs_num_decode=bs,
+        num_spec_step=WIDTH,
+        context_lens=(full_ctx + DEFERRED).tolist(),
+        state_rows=list(range(bs)),
+        state_slots_committed=list(range(3 * bs, 0, -3)),
+    )
+
+
+def _kimi_builder(width, rank, interleave, forward_vars=None, ring=False):
+    """The fields of `KimiAiterMLAGDNMetadataBuilder` its decode staging reads.
+    The draft's own pool spans a block id's keys on every rank in an entry;
+    with ``ring`` the draft keeps a window ring instead."""
+    return SimpleNamespace(
+        dcp_world_size=width,
+        dcp_rank=rank,
+        cp_kv_cache_interleave_size=interleave,
+        index_kpool=1,
+        index_topk=INDEX_TOPK,
+        token_axis_scratch=None,
+        ring_planner=_kimi_ring_planner() if ring else None,
+        model_runner=SimpleNamespace(
+            block_size=KIMI_PAGE,
+            draft_kv_builder=(
+                SimpleNamespace()
+                if ring
+                else SimpleNamespace(
+                    kv_pool=SimpleNamespace(entry_tokens=KIMI_PAGE * width)
+                )
+            ),
+            tokenID_processor=SimpleNamespace(
+                verify_ctx_lens=lambda context_lens: context_lens - DEFERRED
+            ),
+            forward_vars=forward_vars or {},
+        ),
+    )
+
+
+def _host_kimi_step(mla, lens, full_ctx, block_tables, running_bs, rows):
+    """What the host stages for a Kimi decode step whose requests forward
+    ``lens`` (`AiterMLAMetadataBuilder.stage_decode` under DCP, Kimi's
+    `_stage_draft_ctx_slots`), beside the query layout and spec indices."""
+    from atom.distributed.dcp_layout import get_dcp_local_seq_lens
+    from atom.model_ops.attentions.aiter_mla import AiterMLAMetadataBuilder
+    from atom.model_ops.attentions.token_layout.batch_ids import (
+        build_cu_seqlens,
+        build_query_layout,
+    )
+    from atom.model_ops.attentions.token_layout.decode import (
+        decode_positions,
+        span_head_context_lens,
+    )
+    from atom.model_ops.attentions.token_layout.slots import slot_mapping
+    from atom.model_ops.dcp_ops import get_dcp_local_window_lens
+
+    width, rank = mla.dcp_world_size, mla.dcp_rank
+    interleave = mla.cp_kv_cache_interleave_size
+    bs, total = len(lens), int(lens.sum())
+    cu = np.zeros(running_bs + 1, np.int32)
+    batch_ids = np.zeros(rows, np.int32)
+    build_query_layout(lens, running_bs, rows, cu_seqlens_q=cu, batch_ids=batch_ids)
+    ctx = span_head_context_lens(full_ctx, lens, FULL_Q)
+    positions = np.zeros(rows, np.int64)
+    positions[:total] = decode_positions(ctx, lens, cu)
+    slots = np.full(rows, -1, np.int64)
+    slots[:total] = [
+        AiterMLAMetadataBuilder._dcp_round_robin_slot(mla, block_tables[r], pos)
+        for r, pos in zip(np.repeat(np.arange(bs), lens), positions[:total])
+    ]
+    context_lens = np.zeros(running_bs, np.int32)
+    context_lens[:bs] = ctx
+    kv_indptr = np.zeros(running_bs + 1, np.int32)
+    build_cu_seqlens(
+        get_dcp_local_seq_lens(ctx, width, rank, interleave), running_bs, out=kv_indptr
+    )
+    g_kv_indptr = np.zeros(running_bs + 1, np.int32)
+    build_cu_seqlens(ctx, running_bs, out=g_kv_indptr)
+    local = np.zeros(rows, np.int32)
+    local[:total] = get_dcp_local_window_lens(
+        positions[:total], width, rank, interleave
+    )
+    sparse = np.zeros(rows + 1, np.int32)
+    sparse[1 : total + 1] = np.cumsum(
+        AiterMLAMetadataBuilder._sparse_selected_counts(mla, positions[:total] + 1)
+    )
+    sparse[total + 1 :] = sparse[total]
+    draft = np.full(rows, -1, np.int64)
+    if mla.ring_planner is None:
+        entry = mla.model_runner.draft_kv_builder.kv_pool.entry_tokens
+        draft[:total] = slot_mapping(positions[:total], lens, block_tables, entry)
+    else:
+        mla.ring_planner.stage(
+            _kimi_batch(full_ctx),
+            positions,
+            lens,
+            draft,
+            np.empty(running_bs, np.int32),
+            rows,
+            running_bs,
+        )
+    drafted, target, bonus = _host_spec_indices(lens, rows)
+    return {
+        "cu_seqlens_q": cu,
+        "batch_ids": batch_ids,
+        "positions": positions,
+        "slot_mapping": slots,
+        "context_lens": context_lens,
+        "kv_indptr": kv_indptr,
+        "g_kv_indptr": g_kv_indptr,
+        "dcp_local_context_lens": local,
+        "sparse_kv_indptr": sparse,
+        "draft_ctx_slots": draft,
+        "cu_num_draft_tokens": drafted,
+        "target_logits_indices": target,
+        "bonus_logits_indices": bonus,
+    }
+
+
+def _kimi_full_spans(mla, full_ctx, block_tables):
+    """`KimiAiterMLAGDNMetadataBuilder._stage_full_spans` itself, into host
+    buffers: ``(context_lens, slots, draft_slots, max_seqlen_k, counts)``."""
+    from atom.model_ops.attentions.kimi_mla_gdn_attn import (
+        KimiAiterMLAGDNMetadataBuilder,
+    )
+
+    bs = len(full_ctx)
+    var = mla.model_runner.forward_vars
+    var.clear()
+    var["block_tables"] = SimpleNamespace(np=block_tables)
+    var["dspark_full_context_lens"] = SimpleNamespace(np=np.full(bs + 3, -7, np.int32))
+    for name in ("dspark_full_slots", "dspark_full_draft_slots"):
+        var[name] = SimpleNamespace(np=np.full((bs + 3) * FULL_Q, -7, np.int64))
+    counts = {}
+    longest = KimiAiterMLAGDNMetadataBuilder._stage_full_spans(
+        mla, _kimi_batch(full_ctx), SimpleNamespace(set_counts=counts.update)
+    )
+    return (
+        var["dspark_full_context_lens"].np[:bs].copy(),
+        var["dspark_full_slots"].np[: bs * FULL_Q].copy(),
+        var["dspark_full_draft_slots"].np[: bs * FULL_Q].copy(),
+        longest,
+        counts,
+    )
+
+
+def _kimi_rewrite(mla, step, ell, spans, running_bs, rows, budget, device):
+    """The device rewrite of a Kimi step, over buffers holding the host's
+    ``step``."""
+    from atom.spec_decode.dspark_device_alloc import (
+        mla_dcp_decode_rows,
+        query_layout,
+        spec_indices,
+    )
+
+    full_ctx, full_slots, full_draft_slots = (
+        torch.from_numpy(v).to(device) for v in spans
+    )
+    buf = {k: torch.from_numpy(v.copy()).to(device) for k, v in step.items()}
+    buf["target_logits_indices"] = torch.full(
+        (rows,), -7, dtype=torch.int64, device=device
+    )
+    ell = ell.to(device)
+    lens = ell + 1
+    query_layout(
+        lens,
+        running_bs,
+        rows,
+        cu_seqlens_q=buf["cu_seqlens_q"],
+        batch_ids=buf["batch_ids"],
+    )
+    spec_indices(
+        ell,
+        buf["cu_seqlens_q"],
+        budget,
+        cu_num_draft_tokens=buf["cu_num_draft_tokens"],
+        target_logits_indices=buf["target_logits_indices"],
+        bonus_logits_indices=buf["bonus_logits_indices"],
+    )
+    mla_dcp_decode_rows(
+        lens,
+        buf["cu_seqlens_q"],
+        running_bs,
+        rows,
+        FULL_Q,
+        full_context_lens=full_ctx,
+        full_slots=full_slots,
+        positions=buf["positions"],
+        slot_mapping=buf["slot_mapping"],
+        context_lens=buf["context_lens"],
+        kv_indptr=buf["kv_indptr"],
+        g_kv_indptr=buf["g_kv_indptr"],
+        dcp_local_context_lens=buf["dcp_local_context_lens"],
+        sparse_kv_indptr=buf["sparse_kv_indptr"],
+        index_topk=INDEX_TOPK,
+        full_draft_slots=full_draft_slots,
+        draft_ctx_slots=buf["draft_ctx_slots"],
+        dcp_size=mla.dcp_world_size,
+        dcp_rank=mla.dcp_rank,
+        interleave=mla.cp_kv_cache_interleave_size,
+    )
+    buf["target_logits_indices"] = buf["target_logits_indices"][:budget]
+    return {k: v.cpu().numpy() for k, v in buf.items()}
+
+
+def _check_kimi_rewrite(device, ring=False):
+    from atom.spec_decode.dspark_device_alloc import allocate_top_c
+
+    checked = moved = 0
+    for width, interleave in ((2, 1), (8, 1), (4, 2)):
+        for rank in range(width):
+            mla = _kimi_builder(width, rank, interleave, ring=ring)
+            for seed in range(3):
+                for s in _steps(seed):
+                    # Contexts reach past the indexer's top-k, and the table
+                    # holds a block for every `KIMI_PAGE * width` keys.
+                    full_ctx = s.full_ctx
+                    pages = -(-300 // (KIMI_PAGE * width))
+                    tables = np.ascontiguousarray(
+                        np.random.default_rng(seed)
+                        .permutation(s.running_bs * pages)
+                        .astype(np.int32)
+                        .reshape(s.running_bs, pages)
+                    )
+                    *spans, longest, counts = _kimi_full_spans(mla, full_ctx, tables)
+                    bs = len(full_ctx)
+                    np.testing.assert_array_equal(spans[0], full_ctx)
+                    assert longest == int(full_ctx.max())
+                    assert counts == {
+                        "dspark_full_context_lens": bs,
+                        "dspark_full_slots": bs * FULL_Q,
+                        "dspark_full_draft_slots": bs * FULL_Q,
+                    }
+                    ell = allocate_top_c(s.survival.to(device), s.budget).cpu()
+                    fresh = ell.numpy().astype(np.int32) + 1
+                    moved += not np.array_equal(fresh, s.stale)
+                    args = (full_ctx, tables, s.running_bs, s.rows)
+                    want = _host_kimi_step(mla, fresh, *args)
+                    got = _kimi_rewrite(
+                        mla,
+                        _host_kimi_step(mla, s.stale, *args),
+                        ell,
+                        spans,
+                        s.running_bs,
+                        s.rows,
+                        s.budget,
+                        device,
+                    )
+                    for name, value in want.items():
+                        np.testing.assert_array_equal(
+                            got[name], value, err_msg=f"{name} rank {rank}/{width}"
+                        )
+                    checked += 1
+    assert moved >= checked // 3, (moved, checked)
+
+
+@pytest.mark.parametrize("ring", [False, True], ids=["draft_pool", "window_ring"])
+def test_kimi_rewrite_equals_the_host_build_on_every_dcp_rank(ring):
+    _check_kimi_rewrite("cpu", ring)
+
+
+@pytest.mark.parametrize("ring", [False, True], ids=["draft_pool", "window_ring"])
+def test_kimi_rewrite_on_the_device_equals_the_host_build_on_every_dcp_rank(ring):
+    if not (torch.cuda.is_available() is True):
+        pytest.skip("needs a real CUDA/HIP device")
+    _check_kimi_rewrite("cuda", ring)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"decode_rows_by_capacity": lambda: False},
+        {"block_size": 64},
+        {"index_kpool": 4},
+        {"_decode_reads_row_ends": lambda: True},
+        {"kv_shuffled": True},
+        {"spans": False},
+        {"use_mrope": True},
+    ],
+    ids=lambda c: next(iter(c), "audited"),
+)
+def test_kimi_splits_on_the_device_only_where_audited(change):
+    from atom.model_ops.attentions.kimi_mla_gdn_attn import (
+        KimiAiterMLAGDNMetadataBuilder,
+    )
+
+    fields = {
+        "decode_rows_by_capacity": lambda: True,
+        "block_size": 1,
+        "index_kpool": 1,
+        "_decode_reads_row_ends": lambda: False,
+        "kv_shuffled": False,
+    }
+    fields.update((k, v) for k, v in change.items() if k in fields)
+    runner = SimpleNamespace(
+        forward_vars={} if change.get("spans") is False else {"dspark_full_slots": 0},
+        use_mrope=change.get("use_mrope", False),
+    )
+    builder = SimpleNamespace(model_runner=runner, **fields)
+    assert KimiAiterMLAGDNMetadataBuilder.supports_device_alloc(builder) is (not change)
+
+
 def _runner(survival):
     from atom.model_engine.model_runner import ModelRunner
 
