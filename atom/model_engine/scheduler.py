@@ -62,6 +62,7 @@ from atom.model_engine.prefill_order import (
     choose_prefill_order,
 )
 from atom.model_engine.request import RequestOutput
+from atom.model_engine.routed_experts import RoutedExpertsStore
 from atom.model_engine.sequence import (
     Replay,
     Sequence,
@@ -87,6 +88,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger("atom")
 
 _DYNAMIC_CHUNKING_SUPPLY_WINDOW = 16
+
+# Requests ended without finishing their output; no routed experts for them.
+_UNSAMPLED_LEAVE_REASONS = frozenset(
+    {"aborted", "structured_output_error", "logprob_error"}
+)
 
 
 class PrefillLimits(NamedTuple):
@@ -767,6 +773,7 @@ class ScheduledBatch:
             "detailed_sqsq",
             "detailed_sqsk",
             "detailed_sk",
+            "routed_slots",
         )
     )
 
@@ -818,6 +825,8 @@ class ScheduledBatch:
         token_start = int(self.num_scheduled_tokens[:start].sum())
         token_stop = int(self.num_scheduled_tokens[:stop].sum())
         result.scheduled_tokens = self.scheduled_tokens[token_start:token_stop]
+        if "routed_slots" in self.__dict__:
+            result.routed_slots = self.routed_slots[token_start:token_stop]
         result.replaying = {
             i - start: v for i, v in self.replaying.items() if start <= i < stop
         }
@@ -923,6 +932,8 @@ class ScheduledBatchOutput:
         num_rejected: Per-request count of rejected speculative tokens.
         num_bonus: Per-request count of bonus accepted tokens.
         is_deferred_out: Whether output was deferred from a previous step.
+        routed_experts: (KV slots, expert ids) of a forward's rows, when the
+            engine returns routed experts; not necessarily this forward's.
 
     NumPy views are copied before the result enters the output queue. Views
     returned by asynchronous D2H copies otherwise keep pinned tensor storage
@@ -957,6 +968,7 @@ class ScheduledBatchOutput:
         # (main-process) scheduler so the NEXT step can size each request's
         # verification to ell_r+1. None when DSpark scheduling is off.
         self.dspark_ell = dspark_ell
+        self.routed_experts: tuple[np.ndarray, np.ndarray] | None = None
         # O(1) lookup: req_id -> index (lazy-built on first access)
         self._req_id_to_idx: dict[int, int] | None = None
 
@@ -1000,6 +1012,9 @@ class Scheduler:
     # whose media its prefill kept cannot, and is finished instead.
     can_recompute_prompts = True
     pd_admission: PdAdmissionController | None = None
+    # Files every forward's routed experts by KV slot, on an engine that
+    # returns them (`enable_return_routed_experts`).
+    routed_experts: RoutedExpertsStore | None = None
     # Who gets the prefill tokens of a step first (`prefill_order.py`); chosen
     # once in `__init__`.
     prefill_order: ArrivalOrder = ARRIVAL_ORDER
@@ -1063,6 +1078,8 @@ class Scheduler:
             kv_connector=self.kv_connector,
         )
         self.stages_state_on_finish = self.block_manager.num_state_transfer_slots > 0
+        if getattr(config, "enable_return_routed_experts", False):
+            self.routed_experts = RoutedExpertsStore.from_config(config)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.config = config
@@ -2900,6 +2917,10 @@ class Scheduler:
         # blocks reaches the pool's backend once, whichever return was taken.
         self.block_manager.kv.flush()
         self._record_throughput(num_prompt_tokens=_prompt_tokens_of(result))
+        if self.routed_experts is not None and result is not None:
+            batch, seqs = result
+            if batch is not None:
+                batch.routed_slots = self.routed_experts.slots(batch, seqs)
         return result
 
     def _schedule(self) -> tuple[ScheduledBatch, dict[int, Sequence]] | None:
@@ -4124,6 +4145,8 @@ class Scheduler:
             self.pd_admission.cancel(seq)
         self._inflight_prefix_wait.pop(seq.id, None)
         self._lookup_detach_declined.discard(seq.id)
+        if self.routed_experts is not None:
+            self.routed_experts.drop(seq)
         has_inflight_load = bool(getattr(seq, "_counted_as_inflight_load", False))
         seq.status = SequenceStatus.FINISHED
         seq.leave_reason = reason
@@ -5673,6 +5696,7 @@ class Scheduler:
         # Routing credit describes the old allocation, which is surrendered.
         # A new admission must recheck HBM and tier availability.
         seq.dp_est_cached_tokens = 0
+        seq.num_preempted += 1
         seq.status = SequenceStatus.WAITING
         # Strip the placeholder tokens postprocess appended, so the recompute
         # restarts from real context only.
@@ -5713,6 +5737,9 @@ class Scheduler:
             del seq.output_tokens[-strip:]
             seq.num_tokens -= strip
             # Probabilities contain committed tokens only, never placeholders.
+        if self.routed_experts is not None and seq.num_tokens > seq.num_prompt_tokens:
+            # Before its blocks are freed.
+            self.routed_experts.keep(seq)
         seq.num_rejected = 0
         seq.num_bonus_tokens = 0
         seq.num_placeholder_tokens = 0
@@ -5925,6 +5952,9 @@ class Scheduler:
         are still mid-prefill (partial chunks) so their sampled tokens can be
         discarded.
         """
+        if self.routed_experts is not None:
+            # Before the finishing below reads any back.
+            self.routed_experts.file(fwd_output.routed_experts)
         # Remember which seqs were already in the middle of chunked prefill
         # before this postprocess call mutates seq.is_partial_prefill below.
         #
@@ -6514,6 +6544,11 @@ class Scheduler:
             self._producer_watch.observe(self._inflight_token_block)
         for seq in finished_seqs:
             logger.debug("Freeing blocks for finished seq %s", seq.id)
+            if self.routed_experts is not None:
+                if seq.leave_reason in _UNSAMPLED_LEAVE_REASONS:
+                    self.routed_experts.drop(seq)
+                else:
+                    seq.routed_experts = self.routed_experts.take(seq)
             if seq.is_partial_prefill:
                 seq.is_partial_prefill = False
                 self._partial_prefill_count -= 1

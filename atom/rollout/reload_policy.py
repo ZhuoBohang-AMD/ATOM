@@ -149,11 +149,8 @@ class ReloadPolicyMixin:
                 unreloadable.append(f"{prefix}.{name}" if prefix else name)
         return unreloadable
 
-    def _reload_refusal(self) -> str | None:
-        """Why this model's weights cannot be reloaded in place, if they cannot.
-
-        Asked before any sync writes, whatever carries it.
-        """
+    def _reload_topology_refusal(self, model: torch.nn.Module) -> str | None:
+        """Restrictions shared by full-precision and checkpoint-format writes."""
         pcp = self.config.prefill_context_parallel_size
         if pcp > 1:
             return (
@@ -162,7 +159,6 @@ class ReloadPolicyMixin:
                 f"tensor by it as by a TP rank, so some workers would load "
                 f"another rank's shard"
             )
-        model = self._sync_target_model()
         if self.attn_family.is_mla:
             return (
                 "the model attends through MLA, whose decode reads W_K and W_V "
@@ -182,6 +178,14 @@ class ReloadPolicyMixin:
                 f"slots through expert_map, and the replicas are filled after "
                 f"loading, neither of which the updater tracks"
             )
+        return None
+
+    def _reload_refusal(self) -> str | None:
+        """Why this model cannot take a full-precision sync, on any transport."""
+        model = self._sync_target_model()
+        refusal = self._reload_topology_refusal(model)
+        if refusal is not None:
+            return refusal
         refused_experts = [
             (prefix, why)
             for prefix, module in model.named_modules()

@@ -92,6 +92,7 @@ def _served_tp4_fp8_config(*, speculative_config, compilation_config=None):
         pipeline_parallel_size=1,
         is_multinode_tp=False,
         enable_expert_parallel=False,
+        enable_return_routed_experts=False,
         enable_tbo=False,
         enable_tbo_decode=False,
         speculative_config=speculative_config,
@@ -163,6 +164,16 @@ def test_served_deployment_accepts_every_admitted_query_length(
     assert computed == query_length
     atom_config = _served_tp4_fp8_config(speculative_config=speculative_config)
     assert config_refusal(atom_config) is None
+
+
+def test_returning_routed_experts_keeps_plain_decode_on_native_moe():
+    config = _served_tp4_fp8_config(
+        speculative_config=None,
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.TR_HYBRID),
+    )
+    assert config_refusal(config) is None
+    config.enable_return_routed_experts = True
+    assert "enable_return_routed_experts" in config_refusal(config)
 
 
 @pytest.mark.parametrize("num_speculative_tokens", [1, 2])

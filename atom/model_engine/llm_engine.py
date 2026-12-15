@@ -67,6 +67,8 @@ def prepare_config(model, tokenizer=None, **kwargs):
         config.parallel_config.data_parallel_size = data_parallel_size
         if data_parallel_master_port is not None:
             config.parallel_config.data_parallel_master_port = data_parallel_master_port
+        if data_parallel_size > 1:
+            config.validate_routed_experts()
     # Config validated SP before the legacy DP kwargs above landed.
     if (
         config.sequence_parallel_size > 1
@@ -1128,6 +1130,9 @@ class InputOutputProcessor:
                 "token_ids": list(req.completion_token_ids),
                 # `list` for the same reason as `token_ids` above.
                 "logprobs": list(req.logprobs) if req.return_logprobs else None,
+                # None unless the engine has enable_return_routed_experts.
+                "routed_experts": req.routed_experts,
+                "num_preempted": req.num_preempted,
                 "latency": req.leave_time - req.arrive_time,
                 "finish_reason": req.leave_reason,
                 "num_tokens_input": req.num_prompt_tokens,

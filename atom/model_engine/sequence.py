@@ -582,6 +582,11 @@ class Sequence:
         self.first_token_time = 0.0
         self.leave_time = 0.0
         self.leave_reason = ""
+        # Times the scheduler gave its KV back and recomputed it.
+        self.num_preempted = 0
+        # [num_tokens - 1, num_hidden_layers, top_k] expert ids, set when the
+        # request finishes on an engine with enable_return_routed_experts.
+        self.routed_experts: np.ndarray | None = None
 
         # kv_transfer params
         self.kv_transfer_params = kv_transfer_params

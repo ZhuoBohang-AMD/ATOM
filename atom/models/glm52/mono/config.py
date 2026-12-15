@@ -250,6 +250,10 @@ def config_refusal(atom_config) -> str | None:
     """Why this deployment cannot use GLM-5.2 mono, or None."""
     hf = atom_config.hf_config
     spec = atom_config.speculative_config
+    # A plain decode can return routes. This model dispatches mono internally,
+    # bypassing the FusedMoE calls that record them even after native prefill.
+    if spec is None and atom_config.enable_return_routed_experts:
+        return "enable_return_routed_experts needs native MoE routing"
     is_mtp = spec is not None and spec.method == "mtp"
     query_length = 1 if spec is None else spec.num_speculative_tokens + 1
     tp_size = atom_config.tensor_parallel_size

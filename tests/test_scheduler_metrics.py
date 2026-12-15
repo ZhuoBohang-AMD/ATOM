@@ -630,6 +630,7 @@ def test_prefill_context_records_full_prompt_once_and_chunk_batch_totals(monkeyp
         waiting=deque(),
         _behind_settled_resumes=lambda: 0,
         pd_admission=None,
+        routed_experts=None,
     )
     assert Scheduler.preempt(owner, first)
     metrics.enqueue(first)
@@ -703,6 +704,7 @@ def test_decode_request_context_gauge_records_first_dispatch_once(monkeypatch):
         waiting=deque(),
         _behind_settled_resumes=lambda: 0,
         pd_admission=None,
+        routed_experts=None,
     )
     assert Scheduler.preempt(owner, seqs[1])
     metrics.enqueue(seqs[1])

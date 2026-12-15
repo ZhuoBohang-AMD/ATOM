@@ -237,7 +237,10 @@ class PackedCopy:
         else:
             # Both argument storages and their layouts are fixed for this
             # binding. Reuse its compiled kernel; counts and grid stay dynamic.
-            self.kernel[grid](self.device, self.destinations, self.wide)
+            # WORDS rides along, as the JIT call passes it: the launcher of
+            # Triton 3.6 parses a kernel's constexpr arguments too, and
+            # raises "function takes exactly 14 arguments (13 given)" without.
+            self.kernel[grid](self.device, self.destinations, self.wide, 1024)
         return True
 
     def plan_rows(self, i, plan):
@@ -315,7 +318,8 @@ class PackedCopy:
                 num_warps=8,
             )
         else:
+            # With WORDS, as in `submit`.
             self.row_kernel[grid](
-                self.device, self.destinations, self.wide, self.pitches
+                self.device, self.destinations, self.wide, self.pitches, 1024
             )
         return True
