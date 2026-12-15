@@ -124,16 +124,17 @@ class SpecDecodeMetadata:
 _uncaptured_decode_shape_warned = False
 
 
-def _warn_uncaptured_decode_shape(running_bs: int, max_seqlen_q: int) -> None:
+def _warn_uncaptured_decode_shape(running_bs: int, running_tokens: int) -> None:
     global _uncaptured_decode_shape_warned
     if _uncaptured_decode_shape_warned:
         return
     _uncaptured_decode_shape_warned = True
     _logger.warning(
-        "No CUDA graph recorded at (bs=%d, q=%d): decode steps at an uncaptured "
-        "shape run eagerly. Expected only on a P/D producer that keeps a drafter.",
+        "No CUDA graph recorded at (bs=%d, rows=%d): decode steps at an "
+        "uncaptured shape run eagerly. Expected only on a P/D producer that "
+        "keeps a drafter.",
         running_bs,
-        max_seqlen_q,
+        running_tokens,
     )
 
 
@@ -172,8 +173,10 @@ class ForwardMode:
     running_bs: int
     running_tokens: int
     running_tokens_are_unified: bool
-    # Query rows per sequence this step. `num_spec_step + 1` unless a DSpark
-    # shrink cut it, then DP-MAX'd -- so it is the group's, like the widths.
+    # The most query rows any sequence runs this step. `num_spec_step + 1`
+    # unless a DSpark batch-wide shrink cut it, then DP-MAX'd -- so it is the
+    # group's, like the widths. A ragged step keeps the full length here: its
+    # rows are `running_tokens`, not a product of this.
     max_seqlen_q: int
     # TBO's cross-DP AND -- on one rank its own answer, no peer vetoing it.
     tbo_collective_active: bool
@@ -224,8 +227,15 @@ class ForwardMode:
         graph_shapes: Container[tuple[int, int]] | None = None,
         tbo_decode: bool = False,
         tbo_decode_graphs: bool = False,
+        decode_rows: int | None = None,
     ) -> "ForwardMode":
         """Run the step's DP collective and settle its shape from the result.
+
+        ``decode_rows``: the rows of the FULL recording a ragged decode packs
+        its requests' tokens into (`ModelRunner._dspark_apply_ragged`), which
+        are then its `running_tokens`. Only a group of one, never split, takes
+        one: the rows were chosen for this rank's batch, at the capture size
+        the ladder below gives it.
 
         ``tbo_decode``: a decode every rank runs splits into TBO micro-batches
         where its bucket does (`decode_bucket_splits`); it casts no vote.
@@ -320,9 +330,9 @@ class ForwardMode:
         #
         # The ladder answers the batch question alone, but a recording is keyed
         # by its request bucket (`request_bucket`). Only a P/D producer passes
-        # `graph_shapes`: it keeps its drafter, so capture holds the
-        # draft_num=mtp_k buckets, while the scheduler never speculates for it
-        # and every decode it runs has no draft. That holds on every rank, its DP dummy included, and
+        # `graph_shapes`: it keeps its drafter, so capture holds buckets of
+        # `mtp_k + 1` rows a request, while the scheduler never speculates for
+        # it and every decode it runs has no draft. That holds on every rank, its DP dummy included, and
         # `running_bs` is the group's, so the lookup is DP-agreed: the group
         # replays or runs eagerly as one.
         # A step the group splits into TBO microbatches has no recording of its
@@ -336,29 +346,36 @@ class ForwardMode:
         # decoding (`unified`) or all prefilling.
         req_graphs = graphable and (unified or all(sync.prefill_across_dp))
         replayable = req_graphs and not is_prefill and on_ladder
-        shape_captured = (
-            graph_shapes is None
-            or request_bucket(running_bs, max_seqlen_q) in graph_shapes
-        )
-        if replayable and not shape_captured:
-            _warn_uncaptured_decode_shape(running_bs, max_seqlen_q)
-        use_cudagraph = replayable and shape_captured
         # A replayed bucket that splits was recorded split at the bucket, and
         # an eager split cuts the same bucket: on every rank alike, whatever
         # each rank scheduled into it.
         splits_decode = tbo_collective_active and not is_prefill
 
-        running_tokens, decode_recorded = cls._running_tokens(
-            is_prefill=is_prefill,
-            unified=unified,
-            running_bs=running_bs,
-            scheduled_tokens=scheduled_tokens,
-            running_tokens_per_dp_rank=running_tokens_per_dp_rank,
-            # A split decode's micro-batches are cut by request, each
-            # `max_seqlen_q` running tokens a request wide.
-            packed_decode=is_block_drafter and not splits_decode,
-            max_seqlen_q=max_seqlen_q,
+        if decode_rows is not None:
+            assert (
+                dp_size == 1 and not splits_decode and not is_prefill
+            ), "a ragged decode's rows are one rank's, of an unsplit decode"
+            assert scheduled_tokens <= decode_rows, (scheduled_tokens, decode_rows)
+            running_tokens, decode_recorded = int(decode_rows), False
+        else:
+            running_tokens, decode_recorded = cls._running_tokens(
+                is_prefill=is_prefill,
+                unified=unified,
+                running_bs=running_bs,
+                scheduled_tokens=scheduled_tokens,
+                running_tokens_per_dp_rank=running_tokens_per_dp_rank,
+                # A split decode's micro-batches are cut by request, each
+                # `max_seqlen_q` running tokens a request wide.
+                packed_decode=is_block_drafter and not splits_decode,
+                max_seqlen_q=max_seqlen_q,
+            )
+        shape_captured = (
+            graph_shapes is None
+            or request_bucket(running_bs, running_tokens) in graph_shapes
         )
+        if replayable and not shape_captured:
+            _warn_uncaptured_decode_shape(running_bs, running_tokens)
+        use_cudagraph = replayable and shape_captured
         token_graph = cls._pad_to_token_graph(
             graphable, sync, running_tokens_per_dp_rank
         )
@@ -906,10 +923,19 @@ class DPStage:
         )
 
 
-def request_bucket(running_bs: int, max_seqlen_q: int) -> tuple[int, int]:
-    """A request bucket (`ReqGraph`): the requests a step runs, and the draft
-    tokens each verifies -- its query rows less the one it decodes."""
-    return running_bs, max_seqlen_q - 1
+def request_bucket(running_bs: int, running_tokens: int) -> tuple[int, int]:
+    """A request bucket (`ReqGraph`): the requests a step runs, and the rows
+    its forward runs. A uniform decode of ``q`` tokens a request runs
+    ``running_bs * q`` of them (`uniform_bucket`); a ragged one runs the rows
+    its requests' tokens were packed into (`ForwardMode.decide`'s
+    ``decode_rows``)."""
+    return running_bs, running_tokens
+
+
+def uniform_bucket(running_bs: int, max_seqlen_q: int) -> tuple[int, int]:
+    """The request bucket of ``running_bs`` requests of ``max_seqlen_q``
+    tokens each."""
+    return request_bucket(running_bs, running_bs * max_seqlen_q)
 
 
 @dataclass

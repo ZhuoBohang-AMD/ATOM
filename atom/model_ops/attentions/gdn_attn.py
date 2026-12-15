@@ -1838,23 +1838,40 @@ class GDNStateMixin(PoolRowsMixin):
 
         attn_metadata.gdn_metadata = gdn_metadata
 
-    def _build_gdn_capture_metadata(self, bs: int):
+    def _build_gdn_capture_metadata(
+        self, bs: int, q_len: int | None = None, rows: int | None = None
+    ):
+        """``q_len``: each request's query length in the graph, below the
+        verify length for a DSpark query bucket; None records that length.
+        ``rows``: the tokens the graph records where not ``bs * q_len``, its
+        requests laid out as the runner published them (`cu_seqlens_q`)."""
         if self.use_spec_decode:
+            q_len = q_len or self.num_spec + 1
+            tokens = bs * q_len if rows is None else rows
+            # Every capture writes its own layout: a bucket's would otherwise
+            # outlive it into the next bucket's capture.
+            self.spec_query_start_loc[: bs + 1].copy_(
+                torch.arange(
+                    0, tokens + 1, q_len, dtype=torch.int32, device=self.device
+                )
+                if rows is None
+                else self.model_runner.forward_vars["cu_seqlens_q"].gpu[: bs + 1]
+            )
             gdn_metadata = GDNAttentionMetadata(
                 num_prefills=0,
                 num_prefill_tokens=0,
                 num_decodes=0,
                 num_decode_tokens=0,
                 num_spec_decodes=bs,
-                num_spec_decode_tokens=bs * (self.num_spec + 1),
-                num_actual_tokens=bs * (self.num_spec + 1),
+                num_spec_decode_tokens=tokens,
+                num_actual_tokens=tokens,
                 has_initial_state=None,
                 spec_query_start_loc=self.spec_query_start_loc[: bs + 1],
                 non_spec_query_start_loc=None,
                 spec_state_indices_tensor=self.spec_state_indices_tensor.gpu[:bs],
                 non_spec_state_indices_tensor=None,
                 spec_sequence_masks=self.spec_sequence_masks[:bs],
-                spec_token_indx=self.spec_token_indx[: bs * (self.num_spec + 1)],
+                spec_token_indx=self.spec_token_indx[:tokens],
                 non_spec_token_indx=self.non_spec_token_indx[:0],
                 num_accepted_tokens=self.num_accepted_tokens[:bs],
                 nums_dict=None,

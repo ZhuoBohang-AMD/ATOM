@@ -21,6 +21,7 @@ paper Appendix A), not a perf optimization — see ``_GREEDY_EARLY_STOP``.
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Sequence
 
 import numpy as np
@@ -74,7 +75,10 @@ def calibrate_confidence(
         raise ValueError(
             f"sts_temperatures length {t.numel()} != block size {c.shape[1]}"
         )
-    if torch.any(t <= 0):
+    # Host tensors only: testing a device one reads it back, which waits for
+    # every queued kernel each step. The server's are checked when the profile
+    # loads (`validate_calibration`).
+    if t.device.type == "cpu" and torch.any(t <= 0):
         raise ValueError(
             "STS temperatures must be strictly positive (order-preserving)."
         )
@@ -281,26 +285,17 @@ def schedule_prefix_lengths_tensor(
     return ell
 
 
-def ragged_verify_len(
-    ell: int | None, full_q: int, num_bonus: int, scheduled_len: int
-) -> int | None:
-    """Per-request RAGGED verify length (paper §5.2 avoid-padding), or None when
-    no length is representable and the caller must stay rectangular.
+def ragged_verify_len(ell: int | None, full_q: int, scheduled_len: int) -> int:
+    """Per-request RAGGED verify length (paper §5.2 avoid-padding): ``ell + 1``
+    in ``[1, full_q]``, and never past what the scheduler scheduled.
 
-    `num_bonus` is THIS request's count, never the batch's largest: the anchor
-    sits at `segment_start_i + num_bonus_i`, so a request that accepted 2 needs
-    3 tokens whatever its neighbours accepted.
+    Nothing in the step bounds it from below by what the request accepted
+    before: the verdict puts the anchor at ``segment_start + num_accepted`` with
+    ``num_accepted <= length - 1`` of THIS step, and rejections count against
+    the ``full_q`` reservation, not the forwarded length.
     """
-    lo = max(num_bonus + 1, 1)
-    if 0 < scheduled_len < lo:
-        return None  # bounds cross -> no representable ragged length
-
     ell_i = full_q - 1 if ell is None else int(ell)
-    li = max(ell_i, num_bonus) + 1
-    if li < lo:
-        li = lo
-    elif li > full_q:
-        li = full_q
+    li = min(max(ell_i + 1, 1), full_q)
     if 0 < scheduled_len < li:
         li = scheduled_len
     return li
@@ -309,28 +304,16 @@ def ragged_verify_len(
 def ragged_verify_lens(
     ells: Sequence[int | None],
     full_q: int,
-    num_bonus: np.ndarray,
     scheduled_lens: np.ndarray,
-) -> np.ndarray | None:
-    """Vectorized `ragged_verify_len` over a batch, or None to stay rectangular.
-
-    Takes the bonus counts as an ARRAY so no caller can reach for a batch-wide
-    summary of them: the maximum would lift every request to the largest one's
-    floor, which at real concurrency is `full_q` -- the ragged path silently
-    doing nothing. One unrepresentable request aborts the batch, since the
-    layout is chosen once per step.
-    """
+) -> np.ndarray:
+    """Vectorized `ragged_verify_len` over a batch."""
     bs = len(scheduled_lens)
-    nb = np.asarray(num_bonus, dtype=np.int64)
     sched = np.asarray(scheduled_lens, dtype=np.int64)
-    lo = np.maximum(nb + 1, 1)
     bounded = sched > 0  # 0 means "no scheduler bound to honor"
-    if np.any(bounded & (sched < lo)):
-        return None
     ell = np.fromiter(
         (full_q - 1 if e is None else e for e in ells), dtype=np.int64, count=bs
     )
-    li = np.clip(np.maximum(ell, nb) + 1, lo, full_q)
+    li = np.clip(ell + 1, 1, full_q)
     return np.where(bounded & (sched < li), sched, li).astype(np.int32)
 
 
@@ -372,6 +355,113 @@ def quantize_to_bucket(q: int, buckets: list[int]) -> int:
         if b >= q:
             return b
     return buckets[-1]
+
+
+def decode_row_tiers(
+    running_bs: int, query_lengths: Sequence[int], full_q: int, row_step: int = 0
+) -> list[int]:
+    """The rows FULL decode graphs of ``running_bs`` requests are recorded at
+    for a ragged verify: ``running_bs * q`` for each of ``query_lengths``
+    (`resolve_q_buckets`, which holds ``full_q``), and, where ``row_step`` is
+    finer than that, every ``running_bs + k * row_step`` below the full
+    length's rows."""
+    rows = {running_bs * q for q in query_lengths}
+    if 0 < row_step < running_bs:
+        rows.update(range(running_bs + row_step, running_bs * full_q, row_step))
+    return sorted(rows)
+
+
+def tier_query_bound(rows: int, running_bs: int, full_q: int) -> int:
+    """The ``max_seqlen_q`` a ragged recording of ``running_bs`` requests at
+    ``rows`` holds, captured and replayed alike: one where every request runs
+    one row -- the single-token path -- the full length otherwise, as no
+    request there runs more than it."""
+    return 1 if rows == running_bs else full_q
+
+
+def ragged_graph_rows(
+    lengths: np.ndarray, running_bs: int, tiers: Sequence[int], full_q: int
+) -> int | None:
+    """Rows of the FULL recording a ragged decode of ``lengths`` replays, or
+    None when the step should stay rectangular.
+
+    A recording of ``running_bs`` requests at ``rows`` runs that many rows
+    whatever its requests' lengths, and a ragged step packs its tokens into
+    their head: the fewest recorded ``tiers`` that hold them. The
+    ``running_bs`` rows ran the single-token path, where a row is a request
+    (`tier_query_bound`), so a step with any longer request needs more. Only
+    the full length's rows holding the step means no rows are saved, and the
+    step forwards every request whole.
+    """
+    lengths = np.asarray(lengths)
+    rows = _tier_rows(
+        int(lengths.sum()),
+        bool(lengths.size) and int(lengths.max()) > 1,
+        running_bs,
+        tiers,
+    )
+    return None if rows >= running_bs * full_q else rows
+
+
+def _tier_rows(tokens: int, any_longer: bool, running_bs: int, tiers) -> int:
+    """`ragged_graph_rows`' tier from the step's total alone, the largest
+    where none holds it."""
+    need = max(tokens, running_bs + 1) if any_longer else tokens
+    index = bisect.bisect_left(tiers, need)
+    return tiers[min(index, len(tiers) - 1)]
+
+
+def capacity_step_ms(
+    graph_ms: dict[tuple[int, int], float],
+    capture_sizes: Sequence[int],
+    full_q: int,
+    max_num_seqs: int,
+    base_ms: dict[int, float] | None = None,
+) -> np.ndarray:
+    """``ms[R, B]``: what a ragged step of ``R`` requests forwarding ``B``
+    tokens costs on FULL graphs, row ``R`` in ``0 .. max_num_seqs`` and
+    column ``B`` in ``0 .. max_num_seqs * full_q``.
+
+    The step replays the recording `ragged_graph_rows` picks among the timed
+    ones, at the smallest capture size holding ``R``: ``graph_ms[(size,
+    rows)]``, plus ``base_ms[size]`` (what the step costs besides the graph)
+    where given. A step forwarding every request whole stays rectangular and
+    replays the size's full length, padding included; a shorter step costs no
+    more than that, as one whose recording does stays rectangular too
+    (`ModelRunner._dspark_full_is_cheaper`) -- the full length can run a path
+    the shorter recordings cannot, as Mono. Columns under ``R`` (no request
+    forwards nothing) hold the ``B = R`` time. Past the largest size the step
+    runs eagerly, at no time measured here; those rows take the largest
+    size's.
+    """
+    sizes = sorted(int(s) for s in capture_sizes)
+    width = max_num_seqs * full_q + 1
+    out = np.empty((max_num_seqs + 1, width), dtype=np.float64)
+    for r in range(max_num_seqs + 1):
+        requests = max(r, 1)
+        size = next((s for s in sizes if s >= requests), sizes[-1])
+        tiers = sorted(rows for s, rows in graph_ms if s == size)
+        if size * full_q not in tiers:
+            raise ValueError(f"no full-length time for {size} requests")
+        base = 0.0 if base_ms is None else float(base_ms[size])
+        full = base + graph_ms[(size, size * full_q)]
+        for b in range(width):
+            if b >= requests * full_q:
+                out[r, b] = full
+                continue
+            tokens = max(b, requests)
+            rows = _tier_rows(tokens, tokens > requests, size, tiers)
+            out[r, b] = min(base + graph_ms[(size, rows)], full)
+    return out
+
+
+def full_length_dominates(sps_row: np.ndarray, requests: int, full_q: int) -> bool:
+    """Whether a step of ``requests`` verifies every draft whatever its
+    confidences: no total under the full length runs faster on ``sps_row``
+    (one request count's `capacity_step_ms` row, in steps per second), so the
+    full length's expected tokens, the most, win any search."""
+    full = requests * full_q
+    return bool(np.all(sps_row[requests:full] <= sps_row[full]))
 
 
 def resize_decode_tokens(batch, new_lens: np.ndarray) -> None:
@@ -438,14 +528,7 @@ def apply_q_bucket(batch, drafter, dspark, *, apply_ragged=None) -> int | None:
         if max_ell >= full_q - 1:
             break
 
-    max_num_bonus = 0
-    num_bonus_arr = getattr(batch, "num_bonus", None)
-    if num_bonus_arr is not None:
-        nb = np.asarray(num_bonus_arr)[row0 : row0 + scheduled_bs]
-        if nb.size > 0:
-            max_num_bonus = int(nb.max())
-    need = max(max_ell + 1, max_num_bonus + 1)
-    q = quantize_to_bucket(need, buckets)
+    q = quantize_to_bucket(max_ell + 1, buckets)
     if q >= full_q:
         return None
 

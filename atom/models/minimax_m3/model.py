@@ -1705,6 +1705,10 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         # are its own. A dense layer (M3's original checkpoints) reads both.
         self.reads_dense_decode_metadata = not every_attention_layer_sparse(config)
         self._mono = MonoDecode(self, atom_config)
+        # Whether mono decode is configured for this deployment: the attention
+        # builder then keeps a step forwarding every request whole in the
+        # uniform layout mono reads, under a ragged DSpark verify too.
+        self.mono_decode_configured = self._mono.configured
         # Set by a VL model with a vision tower: its compiled MiniMaxM3Model is
         # captured once, so it must always see inputs_embeds -- a text-only
         # capture would replay without them and drop the image embeddings.
@@ -1808,6 +1812,7 @@ class MiniMaxM3SparseForConditionalGenerationTextOnly(nn.Module):
         self.reads_dense_decode_metadata = (
             self.language_model.reads_dense_decode_metadata
         )
+        self.mono_decode_configured = self.language_model.mono_decode_configured
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.language_model.get_input_embeddings(input_ids)

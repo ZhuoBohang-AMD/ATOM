@@ -934,8 +934,13 @@ class EngineArgs:
                 "verification (per-request verify length ell_r).\n"
                 '  - "ragged": bool, enable per-request ragged verify '
                 "(no batch-level q padding).\n"
-                '  - "ragged_graph_sizes": str, comma-separated per-seq CUDA-graph '
-                'query-length buckets to capture, e.g. "1,3,6" or "8".\n'
+                '  - "ragged_graph_sizes": str, comma-separated query lengths q; '
+                "the ragged path records graphs at bs*q rows for each, "
+                'e.g. "1,3,6" or "8".\n'
+                '  - "ragged_row_step": int, also record every bs + k*step rows '
+                "below the full length's (0: bs*q alone).\n"
+                '  - "ragged_boundary": bool, a decode step whose requests all '
+                "ran the decode step before it runs ragged too.\n"
                 '  - "q_buckets": str, CUDA-graph query-length buckets for the '
                 "older batch-uniform q-bucket verify path.\n"
                 '  - "disable_sps_calib": bool, skip SPS calibration and use the '

@@ -243,6 +243,7 @@ def test_mla_dcp_decode_warmup_without_a_kv_pool(load, dummy, rank, width):
         total_tokens_num_decode=rows * width,
         context_lens=np.full(rows, width + 1, dtype=np.int32),
         num_scheduled_tokens=np.full(rows, width, dtype=np.int32),
+        num_spec_step=width - 1,
         block_tables=[] if dummy else [[2], [3]],
         is_dummy_run=dummy,
     )

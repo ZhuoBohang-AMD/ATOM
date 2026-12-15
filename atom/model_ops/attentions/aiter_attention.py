@@ -10,7 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
-from atom.config import _is_minimax_m3_config, kv_cache_torch_dtype
+from atom.config import FP4_CACHE_DTYPES, _is_minimax_m3_config, kv_cache_torch_dtype
 from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_ops.attention_mha import PagedAttentionImpl, use_pa_decode_bf16_asm
@@ -44,6 +44,7 @@ from .token_layout.decode import (
     decode_positions,
     query_is_uniform,
     ragged_decode_refusal,
+    span_head_context_lens,
 )
 from .token_layout.slots import slot_mapping
 
@@ -312,6 +313,17 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 num_head_k * self.max_bs * max_qlen,
                 **i32_kwargs,
             )
+        # `decode_rows_by_capacity`, answered once the layers exist; and its
+        # buffers, allocated with the first metadata that reads them.
+        self._rows_by_capacity: bool | None = None
+        self._ragged_sparse_buffers: tuple[torch.Tensor, ...] | None = None
+        # `_lays_rows_by_request`'s exception: read here, once, as a
+        # recording and its replays must be laid out alike.
+        self._full_verify_uniform = bool(
+            getattr(
+                getattr(model_runner, "model", None), "mono_decode_configured", False
+            )
+        )
         self._index_scorers = (
             allocate_index_scorers(
                 self.model_runner.config,
@@ -359,6 +371,23 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             ),
         }
         self.model_runner.forward_vars.update(pa_persistent_metadata)
+        if getattr(getattr(config, "dspark", None), "device_alloc", False):
+            # What `dspark_device_alloc.decode_rows` lays a device-allocated
+            # step out from: each decode request's context with its whole draft
+            # span, and the span's KV slots, request-major.
+            self.model_runner.forward_vars.update(
+                {
+                    "dspark_full_context_lens": CpuGpuBuffer(
+                        self.max_bs, publication_group="seq_metadata", **i32_kwargs
+                    ),
+                    "dspark_full_slots": CpuGpuBuffer(
+                        self.max_bs * max_qlen,
+                        publication_group="seq_metadata",
+                        dtype=torch.int64,
+                        device=self.device,
+                    ),
+                }
+            )
         if model_runner.config.enable_tbo:
             self._allocate_ubatch_buffers(max_qlen)
 
@@ -373,6 +402,11 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             "kv_indptr",
             "positions",
         )
+        if "dspark_full_slots" in self.model_runner.forward_vars:
+            members["decode_metadata"] += (
+                "dspark_full_context_lens",
+                "dspark_full_slots",
+            )
         return members
 
     def _ubatch_buffer_shapes(self) -> dict[str, tuple[int, ...]]:
@@ -741,6 +775,141 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             self.block_ratio,
         )
 
+    def decode_rows_by_capacity(self) -> bool:
+        """MiniMax-M3 under DSpark's ragged verify, with every target attention
+        layer indexed sparse over a KV and an index that are not FP4, and no
+        indexer CP, DP or micro-batches. Its decode then lays the rows out by
+        request (`_ragged_sparse_decode_metadata`): the index top-k runs its
+        ragged form, bounded per request by the full verify length, and the
+        attention reads one selection per row."""
+        if self._rows_by_capacity is None:
+            self._rows_by_capacity = self._sparse_rows_by_capacity()
+        return self._rows_by_capacity
+
+    def _lays_rows_by_request(self, requests: int, rows: int) -> bool:
+        """Whether a sparse decode of ``requests`` over ``rows`` rows is laid
+        out by request rows (`_ragged_sparse_decode_metadata`), recorded and
+        replayed alike: under `decode_rows_by_capacity` every one, except the
+        full verify length's where the model's mono decode is configured
+        (``mono_decode_configured``). That recording runs only steps forwarding
+        every request whole (`ragged_graph_rows` keeps a step that fills it
+        rectangular), which is the uniform layout, the one mono reads: kept in
+        it, a ragged deployment's whole-verify steps run what the fixed-length
+        one runs them on. The answer is a function of the recording's key, so a
+        replay stages what its recording was built on."""
+        if not self.decode_rows_by_capacity():
+            return False
+        if not self._full_verify_uniform:
+            return True
+        full_q = int(self.model_runner.forward_vars["max_qlen"])
+        return rows != requests * full_q
+
+    def supports_device_alloc(self) -> bool:
+        """MiniMax-M3's rows by request, without MRoPE: `finish_decode` lays
+        the step out again from the full spans `stage_decode` staged."""
+        return (
+            self.decode_rows_by_capacity()
+            and "dspark_full_slots" in self.model_runner.forward_vars
+            and not self.model_runner.use_mrope
+        )
+
+    def _sparse_rows_by_capacity(self) -> bool:
+        from atom.model_ops.attention_mha import SparseMHAPagedAttentionImpl
+
+        config = self.model_runner.config
+        spec = config.speculative_config
+        if not (
+            self._has_sparse_attention
+            and spec is not None
+            and spec.method == "dspark"
+            and config.dspark.ragged
+            and config.parallel_config.data_parallel_size == 1
+            and not config.enable_tbo
+            and "" not in self._index_scorers
+        ):
+            return False
+        text_config = getattr(config.hf_config, "text_config", config.hf_config)
+        target_layers = text_config.num_hidden_layers
+        target = [
+            impl
+            for module in config.compilation_config.static_forward_context.values()
+            if isinstance(impl := getattr(module, "impl", None), PagedAttentionImpl)
+            and impl.layer_num < target_layers
+        ]
+        return bool(target) and all(
+            isinstance(impl, SparseMHAPagedAttentionImpl)
+            and impl.kv_cache_dtype not in FP4_CACHE_DTYPES
+            and impl.index_cache_dtype not in FP4_CACHE_DTYPES
+            and impl.indexer_cp_group is None
+            for impl in target
+        )
+
+    def _ragged_sparse_decode_metadata(
+        self,
+        *,
+        cu_seqlens_q: torch.Tensor,
+        seq_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        max_seq_len: int,
+        rows: int,
+        live_rows: int,
+    ):
+        """The sparse decode metadata of ``rows`` query rows laid out by request:
+        request ``b``'s off ``cu_seqlens_q``, the first ``live_rows`` of them a
+        request's, the rest none's.
+
+        Every layer emits its selection into the one ``(sparse_bt, sparse_ctx)``
+        pair of the step, persistent because a replay reads the pointers baked in
+        at capture. The selector writes only a request's rows, so the rest are
+        set here, once a step, to an empty selection (no key, page 0) and zero
+        bound columns -- what a zero-length pad request's rows get in the uniform
+        layout."""
+        var = self.model_runner.forward_vars
+        heads = self._num_idx_heads
+        if self._ragged_sparse_buffers is None:
+            from atom.model_ops.minimax_m3.index_topk import PAGES_PER_SPARSE_BLOCK
+
+            text_config = getattr(
+                self.model_runner.config.hf_config,
+                "text_config",
+                self.model_runner.config.hf_config,
+            )
+            topk = text_config.sparse_attention_config["sparse_topk_blocks"]
+            capacity = heads * self.max_bs * int(var["max_qlen"])
+            i32 = {"dtype": torch.int32, "device": self.device}
+            self._ragged_sparse_buffers = (
+                torch.zeros(self.max_bs, **i32),
+                torch.zeros(capacity, topk * PAGES_PER_SPARSE_BLOCK, **i32),
+                torch.zeros(capacity, **i32),
+            )
+        prefix_buf, bt_buf, ctx_buf = self._ragged_sparse_buffers
+        assert rows * heads <= ctx_buf.shape[0], (rows, heads, ctx_buf.shape)
+        bs = seq_lens.shape[0]
+        prefix_lens = prefix_buf[:bs]
+        torch.sub(seq_lens, cu_seqlens_q[1:] - cu_seqlens_q[:-1], out=prefix_lens)
+        sparse_metadata = make_sparse_decode_metadata(
+            seq_lens=seq_lens,
+            block_table=block_table,
+            slot_mapping=slot_mapping,
+            max_seq_len=max_seq_len,
+            max_query_len=int(var["max_qlen"]),
+            num_idx_heads=heads,
+            n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
+            ragged=(
+                cu_seqlens_q,
+                prefix_lens,
+                (bt_buf[: rows * heads], ctx_buf[: rows * heads]),
+            ),
+        )
+        if live_rows < rows:
+            bt_buf[live_rows * heads : rows * heads].zero_()
+            ctx_buf[live_rows * heads : rows * heads].zero_()
+            sparse_metadata.n_valid_column_per_row.view(heads, rows)[
+                :, live_rows:
+            ].zero_()
+        return sparse_metadata
+
     def get_kv_transfer_tensors(self):
         from atom.kv_transfer.disaggregation.types import KVTransferTensors
 
@@ -1050,12 +1219,18 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
         context_lens = np.asarray(batch.context_lens, dtype=np.int32)
 
-        if max_seqlen_q > 1:
-            context_lens = self.model_runner.tokenID_processor.verify_ctx_lens(
+        _, lengths, cu_seqlens_q = self.decode_spans(batch)
+        full_q = batch.num_spec_step + 1
+        span_context_lens = context_lens
+        # A DSpark step shrunk to one token is still a verify step.
+        if max_seqlen_q > 1 or full_q > max_seqlen_q:
+            span_context_lens = self.model_runner.tokenID_processor.verify_ctx_lens(
                 context_lens
             )
-        _, lengths, cu_seqlens_q = self.decode_spans(batch)
-        if not query_is_uniform(lengths, max_seqlen_q):
+            context_lens = span_head_context_lens(span_context_lens, lengths, full_q)
+        if not (
+            query_is_uniform(lengths, max_seqlen_q) or self.decode_rows_by_capacity()
+        ):
             self._refuse_ragged_on_rectangular_layers(lengths, max_seqlen_q)
         positions = decode_positions(context_lens, lengths, cu_seqlens_q)
         max_seqlen_k = int(context_lens.max(initial=0))
@@ -1091,6 +1266,11 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         counts = dict(vars_used)
         if not self.model_runner.use_mrope:
             counts["positions"] = running_tokens
+        if getattr(self.model_runner, "dspark_device_step", None) is not None:
+            # The device splits the step's rows anew (`finish_decode`): a
+            # request may forward up to its whole span.
+            counts.update(self._stage_full_spans(span_context_lens, full_q))
+            max_seqlen_k = int(span_context_lens.max(initial=0))
         group.set_counts(counts)
         ctx = {el: var[el].gpu[:num] for el, num in vars_used}
         ctx["block_tables"] = block_table_state(var["block_tables"]).stage(
@@ -1116,6 +1296,29 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             positions = var["positions"].gpu[:running_tokens]
         return attn_metadata, positions
 
+    def _stage_full_spans(
+        self, span_context_lens: np.ndarray, full_q: int
+    ) -> dict[str, int]:
+        """Stage each decode request at its whole ``full_q``-token span: its
+        context, and its span's KV slots by the same expression as the step's
+        own (after `prepare_block_tables`). Returns the counts."""
+        var = self.model_runner.forward_vars
+        scheduled_bs = len(span_context_lens)
+        lengths = np.full(scheduled_bs, full_q, dtype=np.int32)
+        cu = np.arange(scheduled_bs + 1, dtype=np.int32) * full_q
+        var["dspark_full_slots"].np[: scheduled_bs * full_q] = slot_mapping(
+            decode_positions(span_context_lens, lengths, cu),
+            lengths,
+            var["block_tables"].np,
+            self.model_runner.block_size,
+            scratch=self.token_axis_scratch,
+        )
+        var["dspark_full_context_lens"].np[:scheduled_bs] = span_context_lens
+        return {
+            "dspark_full_slots": scheduled_bs * full_q,
+            "dspark_full_context_lens": scheduled_bs,
+        }
+
     def finish_decode(
         self,
         batch: ScheduledBatch,
@@ -1124,6 +1327,25 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         running_tokens: int,
         max_seqlen_q: int,
     ) -> None:
+        step = getattr(self.model_runner, "dspark_device_step", None)
+        if step is not None:
+            from atom.spec_decode.dspark_device_alloc import decode_rows
+
+            var = self.model_runner.forward_vars
+            decode_rows(
+                step.lens,
+                var["cu_seqlens_q"].gpu,
+                running_bs,
+                running_tokens,
+                step.full_q,
+                full_context_lens=var["dspark_full_context_lens"].gpu,
+                full_slots=var["dspark_full_slots"].gpu,
+                positions=var["positions"].gpu,
+                slot_mapping=var["slot_mapping"].gpu,
+                context_lens=var["context_lens"].gpu,
+                kv_indptr=var["kv_indptr"].gpu,
+                indptr_block_size=self.block_size,
+            )
         super().finish_decode(
             batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
         )
@@ -1144,7 +1366,29 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             attn_metadata.flydsl_work_plan = self.refresh_flydsl_plan(
                 attn_metadata.context_lens
             )
-        if self._has_sparse_attention:
+        if self._has_sparse_attention and self._lays_rows_by_request(
+            running_bs, running_tokens
+        ):
+            if attn_metadata.ubatches is not None:
+                raise NotImplementedError(
+                    "MiniMax M3 sparse decode by request rows has no micro-batches"
+                )
+            attn_metadata.sparse_attention_metadata = (
+                self._ragged_sparse_decode_metadata(
+                    cu_seqlens_q=attn_metadata.cu_seqlens_q[: running_bs + 1],
+                    seq_lens=attn_metadata.context_lens[:running_bs],
+                    block_table=self._get_sparse_attention_block_tables(
+                        attn_metadata.block_tables[:running_bs],
+                        attn_metadata.context_lens[:running_bs],
+                        running_bs,
+                    ),
+                    slot_mapping=attn_metadata.slot_mapping,
+                    max_seq_len=int(max_seqlen_k),
+                    rows=running_tokens,
+                    live_rows=batch.total_tokens_num_decode,
+                )
+            )
+        elif self._has_sparse_attention:
             # Plain decode (q==1) and eagle3 spec-verify (q==num_spec+1) both run
             # the DECODE sparse path; the decode kernels handle q>1 per-token
             # causal internally via max_query_len.
@@ -1264,18 +1508,29 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         return super().step_needs_eager(batch)
 
     def build_for_cudagraph_capture(
-        self, bs: int, *, decode_ubatch_slices=None
+        self,
+        bs: int,
+        max_q_len: int | None = None,
+        *,
+        rows: int | None = None,
+        decode_ubatch_slices=None,
     ) -> AttentionMetaData:
+        """``max_q_len``: the query length the graph records, below the
+        verify length for a DSpark query bucket; None records that length.
+        ``rows``: the tokens it records over where not ``bs * max_q_len``, a
+        ragged recording's (`decode_rows_by_capacity`), laid out by the
+        lengths the runner published."""
         var = self.model_runner.forward_vars
         max_seqlen_k = self.model_runner.config.max_model_len
-        max_q_len = int(var["max_qlen"])
-        self.publish_capture_layout(bs, max_q_len)
+        if max_q_len is None:
+            max_q_len = int(var["max_qlen"])
+        self.publish_capture_layout(bs, max_q_len, rows)
 
         if self.block_size in (256, 1024):
             ctx_pa_ps = self.set_aiter_persistent_worker_buffers(bs, max_q_len)
         else:
             ctx_pa_ps = {}
-        scheduled_tokens = bs * max_q_len
+        scheduled_tokens = bs * max_q_len if rows is None else rows
         attn_metadata = AttentionMetaData(
             slot_mapping=var["slot_mapping"].gpu[:scheduled_tokens],
             context_lens=var["context_lens"].gpu[:bs],
@@ -1302,19 +1557,35 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             attn_metadata.batch_id_per_q_token = var["batch_id_per_q_token"].gpu[
                 :scheduled_tokens
             ]
-            attn_metadata.sparse_attention_metadata = make_sparse_decode_metadata(
-                seq_lens=seq_lens,
-                block_table=sparse_block_tables,
-                slot_mapping=attn_metadata.slot_mapping,
-                max_seq_len=attn_metadata.max_seqlen_k,
-                max_query_len=max_q_len,
-                num_idx_heads=self._num_idx_heads,
-                n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
-                # a split bucket runs on its micro-batches' maps, as in `finish_decode`
-                index_scorer=(
-                    None if decode_ubatch_slices else self._index_scorers.get("")
-                ),
-            )
+            if self._lays_rows_by_request(bs, scheduled_tokens):
+                # Recorded by request rows, as every replay lays them out
+                # (`finish_decode`): the capture's are `bs` requests over its rows.
+                assert not decode_ubatch_slices
+                attn_metadata.sparse_attention_metadata = (
+                    self._ragged_sparse_decode_metadata(
+                        cu_seqlens_q=attn_metadata.cu_seqlens_q,
+                        seq_lens=seq_lens,
+                        block_table=sparse_block_tables,
+                        slot_mapping=attn_metadata.slot_mapping,
+                        max_seq_len=attn_metadata.max_seqlen_k,
+                        rows=scheduled_tokens,
+                        live_rows=scheduled_tokens,
+                    )
+                )
+            else:
+                attn_metadata.sparse_attention_metadata = make_sparse_decode_metadata(
+                    seq_lens=seq_lens,
+                    block_table=sparse_block_tables,
+                    slot_mapping=attn_metadata.slot_mapping,
+                    max_seq_len=attn_metadata.max_seqlen_k,
+                    max_query_len=max_q_len,
+                    num_idx_heads=self._num_idx_heads,
+                    n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
+                    # a split bucket runs on its micro-batches' maps, as in `finish_decode`
+                    index_scorer=(
+                        None if decode_ubatch_slices else self._index_scorers.get("")
+                    ),
+                )
 
         positions = var["positions"].copy_to_gpu(scheduled_tokens)
         # Decode replays a captured graph, so the op must see a plan HERE

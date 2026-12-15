@@ -337,6 +337,45 @@ def test_capture_preparation_uses_checked_state_sources(monkeypatch, replay):
     runner.h2d_owner.finish()
 
 
+def test_capture_metadata_records_a_query_bucket_below_the_verify(monkeypatch):
+    runner, builder = make_runner(monkeypatch)
+    # A shorter bucket, then the verify length, whose stride must come back.
+    for q_len in (1, 2, None):
+        runner.h2d_owner.begin()
+        builder._prepare_state_indices_for_capture(3)
+        md = builder._build_gdn_capture_metadata(3, q_len)
+        runner.h2d_owner.finish()
+        q = q_len or builder.num_spec + 1
+        assert md.num_spec_decodes == 3
+        assert md.num_spec_decode_tokens == md.num_actual_tokens == 3 * q
+        assert md.spec_query_start_loc.cpu().tolist() == list(range(0, 3 * q + 1, q))
+        assert md.spec_token_indx.cpu().tolist() == list(range(3 * q))
+
+
+def test_capture_metadata_records_ragged_rows_at_the_published_layout(monkeypatch):
+    from atom.model_ops.attentions.token_layout.decode import capture_query_lengths
+
+    runner, builder = make_runner(monkeypatch)
+    q = builder.num_spec + 1
+    rows = 3 * q - 1
+    cu = np.concatenate([[0], np.cumsum(capture_query_lengths(3, rows))])
+    # What the runner published for the capture (`capture_cudagraph`).
+    runner.forward_vars["cu_seqlens_q"] = CpuGpuBuffer(
+        8, dtype=torch.int32, device=runner.device
+    )
+    runner.forward_vars["cu_seqlens_q"].gpu[:4].copy_(
+        torch.as_tensor(cu, dtype=torch.int32)
+    )
+    runner.h2d_owner.begin()
+    builder._prepare_state_indices_for_capture(3)
+    md = builder._build_gdn_capture_metadata(3, q, rows)
+    runner.h2d_owner.finish()
+    assert md.num_spec_decodes == 3
+    assert md.num_spec_decode_tokens == md.num_actual_tokens == rows
+    assert md.spec_query_start_loc.cpu().tolist() == cu.tolist()
+    assert md.spec_token_indx.cpu().tolist() == list(range(rows))
+
+
 def test_anchor_duplicate_rejected_before_source_write(monkeypatch):
     from atom.spec_decode.drafter import Drafter
 

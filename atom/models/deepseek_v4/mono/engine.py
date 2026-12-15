@@ -11,7 +11,7 @@ import torch
 
 from atom.distributed.group_agreement import group_agree
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
-from atom.utils.forward_context import get_forward_context, request_bucket
+from atom.utils.forward_context import get_forward_context, uniform_bucket
 from atom.utils.region_graph import ReqGraph
 
 logger = logging.getLogger("atom")
@@ -87,7 +87,7 @@ class V4MonoReqGraph(ReqGraph):
                 engine.native_graph_replays += 1
                 return self.native.replay(args, kwargs, key, phase)
             if use_graph:
-                output = super().replay(args, kwargs, request_bucket(*chosen), phase)
+                output = super().replay(args, kwargs, uniform_bucket(*chosen), phase)
                 engine.session.graph_replays += 1
                 return output
             output = engine.session.forward(ids, positions)
@@ -141,7 +141,7 @@ class V4MonoEngine:
         use_graph = bool(
             mode.use_cudagraph
             and self._target_graph is not None
-            and self._target_graph.has(request_bucket(*key))
+            and self._target_graph.has(uniform_bucket(*key))
             and mono.graph_is_current(key)
             and not (mono.lane_graph_selected or mono.eager_layout_selected)
         )

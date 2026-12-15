@@ -6,6 +6,9 @@ calibration (order-preserving), throughput objective, greedy admission, and the
 paper's §3.5 early-stop losslessness counterexample.
 """
 
+import json
+from typing import ClassVar
+
 import numpy as np
 import pytest
 import torch
@@ -87,6 +90,34 @@ def test_sts_length_mismatch_raises():
         assert False, "expected ValueError"
     except ValueError:
         pass
+
+
+def test_device_schedule_with_a_profile_never_waits_for_the_gpu():
+    """The decode-path scheduler, with a profile's temperatures on the device,
+    must not read anything back.
+
+    A loaded profile puts its STS temperatures on the GPU, and checking their
+    sign there made every scheduled step copy a bool back: the host stalled in
+    postprocess until the step's kernels drained, then left the GPU idle while
+    it prepared the next one, about 2 ms a step at one request.
+    """
+    if not (_torch.cuda.is_available() is True):
+        pytest.skip("needs a real CUDA/HIP device")
+    from atom.spec_decode.dspark_scheduler import schedule_prefix_lengths_tensor
+
+    width, requests = 7, 4
+    conf = torch.rand(requests, width, device="cuda") * 0.9 + 0.05
+    sps = torch.linspace(100.0, 10.0, requests * (width + 1) + 1, device="cuda")
+    temps = torch.full((width,), 1.2, device="cuda")
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        for early_stop in (True, False):
+            schedule_prefix_lengths_tensor(
+                conf, sps, sts_temperatures=temps, early_stop=early_stop
+            )
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
 
 
 # ----------------------------------------------------------------------------
@@ -542,6 +573,9 @@ def _fresh_scheduler():
     vs._ell_slot_source = [None] * 4
     vs._ell_oneoff_inflight = []
     vs._ell_last_slot = None
+    vs.device_alloc = False
+    vs._survival = None
+    vs.survival_rows = 0
     return vs
 
 
@@ -556,6 +590,33 @@ def test_ell_never_waits_on_the_in_flight_copy():
     assert vs._ell_pending[0][0].synchronize_calls == 0
     # Entries are never consumed; the ring cap in record_ell retires them.
     assert len(vs._ell_pending) == 1
+
+
+def test_a_count_whose_full_length_wins_skips_the_schedule():
+    # Per request count: two requests cut at 2 tokens, three never do.
+    vs = _fresh_scheduler()
+    vs.step_log = None
+    table = _torch.full((4, 3 * 4 + 1), 50.0)
+    table[2, 2:4] = 80.0
+    vs.sps_table = table
+    assert vs.full_length_wins(3, 3) and vs.full_length_wins(9, 3)
+    assert not vs.full_length_wins(2, 3)
+    assert vs.full_is_cheaper(3, 5, 4) and not vs.full_is_cheaper(2, 3, 4)
+
+    # A skipped step queues nothing and reads as every draft verified.
+    vs._ell_pending = [_pending(True, [1, 2], ["A", "B"])]
+    vs.skip_ell(_torch.zeros(3, 3))
+    vs.record_ell(["A", "B", "C"])
+    assert vs._ell_pending[-1] == (None, 3, ["A", "B", "C"])
+    vs._ell_pending.append(_pending(True, [0, 0, 0], ["A", "B", "C"]))
+    assert vs.ell_by_req == {"A": 3, "B": 3, "C": 3}
+    # Requests the last draft left out take a copy older than their draft's,
+    # here the skipped step's.
+    vs._ell_pending.append(_pending(True, [0], ["A"]))
+    assert vs.ell_by_req == {"A": 0, "B": 3, "C": 3}
+    # A step computed after a skipped one is copied as before.
+    vs.set_last_ell(None)
+    assert vs._last_full is None
 
 
 def test_ell_adopts_fixed_generation_not_the_freshest_landed():
@@ -598,6 +659,57 @@ def test_ell_map_is_remapped_by_req_id_not_position():
     ]
     by_req = vs.ell_by_req
     assert [by_req[r] for r in ["C", "A", "B"]] == [1, 2, 5]
+
+
+def test_a_request_the_last_propose_left_out_takes_an_older_draft_s_ell():
+    # A and B decoded twice, then a prefill-only forward proposed for C alone.
+    # The step after it verifies the drafts of A and B's second decode: the
+    # copy two back was computed from those very drafts, so each takes the
+    # copy before it. C has no draft older than the one it verifies.
+    vs = _fresh_scheduler()
+    vs._ell_pending = [
+        _pending(True, [1, 2], ["A", "B"]),
+        _pending(True, [4, 3], ["A", "B"]),  # <- of the drafts A and B verify
+        _pending(False, [6], ["C"]),
+    ]
+    assert vs.ell_by_req == {"A": 1, "B": 2}
+    assert vs._ell_pending[2][0].synchronize_calls == 0
+
+    # Nothing older than their draft has been kept: full length.
+    vs = _fresh_scheduler()
+    vs._ell_pending = [
+        _pending(True, [4, 3], ["A", "B"]),
+        _pending(False, [6], ["C"]),
+    ]
+    assert vs.ell_by_req == {}
+
+
+def test_a_request_that_left_does_not_change_what_the_rest_adopt():
+    # C finished: the last propose named A and B alone. Their drafts are that
+    # propose's, so the copy two back sizes them as on any other step.
+    vs = _fresh_scheduler()
+    vs._ell_pending = [
+        _pending(True, [1, 2, 3], ["A", "B", "C"]),
+        _pending(True, [4, 5, 6], ["A", "B", "C"]),
+        _pending(False, [7, 8], ["A", "B"]),
+    ]
+    by_req = vs.ell_by_req
+    assert (by_req["A"], by_req["B"]) == (4, 5)
+    # C's draft is the copy two back's: only the one before it may size it.
+    assert by_req["C"] == 3
+
+
+def test_which_copy_a_request_adopts_is_identical_across_ranks():
+    def rank(landed):
+        vs = _fresh_scheduler()
+        vs._ell_pending = [
+            _pending(True, [1, 2], ["A", "B"]),
+            _pending(True, [4, 3], ["A", "B"]),
+            _pending(landed, [6], ["C"]),
+        ]
+        return vs.ell_by_req
+
+    assert rank(False) == rank(True) == {"A": 1, "B": 2}
 
 
 def test_prob_verification_needs_ell_from_older_drafts(monkeypatch):
@@ -829,10 +941,11 @@ def test_oneoff_ell_is_held_until_its_own_copy_event_lands(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Ragged verify length is bounded on BOTH sides. Violating either desyncs the
-# batch layout from what the scheduler reserved, and surfaces far downstream as
-# an out-of-range id in the draft's Markov lookup (a device-side ASSERT_TRAP
-# blamed on whatever kernel was in flight), never where the length is chosen.
+# Ragged verify length stays within [1, scheduled length]. Past the scheduled
+# length it desyncs the batch layout from what the scheduler reserved, surfacing
+# far downstream as an out-of-range id in the draft's Markov lookup (a
+# device-side ASSERT_TRAP blamed on whatever kernel was in flight), never where
+# the length is chosen.
 # The ell map is read without syncing, so in steady state it is two steps old
 # while the caller's guard only compares step N-1 with N: a request in both may
 # have had a longer segment at N-2, and its stale ell then exceeds what the
@@ -846,101 +959,71 @@ FULL_Q = 6
 def test_stale_ell_cannot_grow_past_scheduled_len():
     # This seq was already shrunk to 2 by an earlier step; a STALE ell of 5 would
     # ask for 6 and spill into the next seq's segment.
-    assert ragged_verify_len(5, FULL_Q, 0, 2) == 2
+    assert ragged_verify_len(5, FULL_Q, 2) == 2
 
 
 def test_fresh_ell_still_shrinks():
-    assert ragged_verify_len(2, FULL_Q, 0, FULL_Q) == 3
-    assert ragged_verify_len(0, FULL_Q, 0, FULL_Q) == 1
+    assert ragged_verify_len(2, FULL_Q, FULL_Q) == 3
+    assert ragged_verify_len(0, FULL_Q, FULL_Q) == 1
 
 
 def test_missing_ell_verifies_full_length():
     # No ell yet (new request, or its copy still in flight) -> never under-verify.
-    assert ragged_verify_len(None, FULL_Q, 0, FULL_Q) == FULL_Q
+    assert ragged_verify_len(None, FULL_Q, FULL_Q) == FULL_Q
     # ...but still bounded by what was actually scheduled.
-    assert ragged_verify_len(None, FULL_Q, 0, 3) == 3
-
-
-def test_length_covers_bonus_tokens():
-    # Lower bound: must cover max_num_bonus even when ell is smaller, or the
-    # anchor falls outside the shrunk segment.
-    assert ragged_verify_len(0, FULL_Q, 3, FULL_Q) == 4
-
-
-def test_upper_bound_never_breaks_the_lower_bound():
-    """The trap a naive one-sided clamp falls into: capping at scheduled_len
-    must not push the length below max_num_bonus + 1. When the bounds cross
-    there is no representable length and the caller must stay rectangular."""
-    assert ragged_verify_len(1, FULL_Q, 3, 2) is None
-    # Exactly at the bound is fine.
-    assert ragged_verify_len(1, FULL_Q, 3, 4) == 4
+    assert ragged_verify_len(None, FULL_Q, 3) == 3
 
 
 def test_clamped_to_full_q_and_min_one():
-    assert ragged_verify_len(99, FULL_Q, 0, FULL_Q) == FULL_Q
-    assert ragged_verify_len(-5, FULL_Q, 0, FULL_Q) == 1
+    assert ragged_verify_len(99, FULL_Q, FULL_Q) == FULL_Q
+    assert ragged_verify_len(-5, FULL_Q, FULL_Q) == 1
 
 
 def test_nonpositive_scheduled_len_imposes_no_bound():
     # 0 means "no scheduler bound to honor" -- do not collapse the length to 0.
-    assert ragged_verify_len(2, FULL_Q, 0, 0) == 3
+    assert ragged_verify_len(2, FULL_Q, 0) == 3
 
 
-def test_both_bounds_hold_across_the_grid():
+def test_bounds_hold_across_the_grid():
     for ell in (None, -1, 0, 1, 3, 5, 50):
-        for nb in (0, 1, 4):
-            for sched in (1, 2, 3, FULL_Q):
-                li = ragged_verify_len(ell, FULL_Q, nb, sched)
-                if li is None:
-                    assert sched < nb + 1, (ell, nb, sched)
-                    continue
-                assert nb + 1 <= li <= FULL_Q, (ell, nb, sched, li)
-                assert li <= sched, (ell, nb, sched, li)
+        for sched in (1, 2, 3, FULL_Q):
+            li = ragged_verify_len(ell, FULL_Q, sched)
+            assert 1 <= li <= min(FULL_Q, sched), (ell, sched, li)
 
 
 # ---------------------------------------------------------------------------
-# The batch-level rule. These are about `ragged_verify_lens` refusing to let one
-# request's bonus count set another's floor -- the failure that kept this whole
-# path inert, since the summary a caller reaches for is a batch MAXIMUM and one
-# request accepts every draft on nearly every step at real concurrency.
+# The batch-level rule: each request is sized by its own ell, never by a
+# batch-wide summary -- at real concurrency one request schedules every draft on
+# nearly every step, and its length would otherwise be everyone's.
 # ---------------------------------------------------------------------------
 
 
-def test_each_request_answers_to_its_own_bonus_count():
-    """Two requests, bonuses 2 and 5: 3 + 6 = 9 tokens forwarded, not 6 + 6.
-
-    Under the batch max both floors become 6 == FULL_Q, i.e. no shrink at all.
-    `ells` are stale/absent here so the bonus floor is what decides -- exactly
-    the state a mid-stream decode step is in.
-    """
-    lens = ragged_verify_lens([2, 5], FULL_Q, np.array([2, 5]), np.array([6, 6]))
+def test_each_request_answers_to_its_own_ell():
+    """Two requests scheduled 2 and 5 drafts: 3 + 6 = 9 tokens forwarded, not
+    6 + 6."""
+    lens = ragged_verify_lens([2, 5], FULL_Q, np.array([6, 6]))
     assert lens.tolist() == [3, 6]
     assert int(lens.sum()) == 9
 
-    # The defect, stated as its own case so the two are read side by side.
-    flattened = ragged_verify_lens([2, 5], FULL_Q, np.array([5, 5]), np.array([6, 6]))
-    assert flattened.tolist() == [FULL_Q, FULL_Q]
-
 
 def test_one_saturated_request_does_not_pin_the_rest():
-    """The concurrency shape that made this inert: 63 short requests beside one
-    that accepted everything. Only the last should be at full length."""
+    """63 short requests beside one that schedules every draft. Only the last
+    is at full length."""
     bs = 64
-    nb = np.zeros(bs, dtype=np.int32)
-    nb[-1] = FULL_Q - 1  # accepted every draft
-    lens = ragged_verify_lens([1] * bs, FULL_Q, nb, np.full(bs, FULL_Q, dtype=np.int32))
+    ells = [1] * (bs - 1) + [FULL_Q - 1]
+    lens = ragged_verify_lens(ells, FULL_Q, np.full(bs, FULL_Q, dtype=np.int32))
     assert lens[:-1].tolist() == [2] * (bs - 1)
     assert int(lens[-1]) == FULL_Q
-    # Under the batch max this sum is bs * FULL_Q and nothing ever shrinks.
     assert int(lens.sum()) < bs * FULL_Q
 
 
-def test_one_unrepresentable_request_aborts_the_batch():
-    """The layout is chosen once per step, so a single crossing pair has to take
-    the whole batch back to rectangular rather than leaving one seq mis-sized."""
-    assert (
-        ragged_verify_lens([1, 1], FULL_Q, np.array([0, 3]), np.array([6, 2])) is None
-    )
+def test_vectorized_matches_the_scalar_rule():
+    ells = [None, -1, 0, 1, 3, 5, 50, 2]
+    sched = np.array([1, 2, 3, FULL_Q, 0, FULL_Q, 4, 2], dtype=np.int32)
+    lens = ragged_verify_lens(ells, FULL_Q, sched)
+    assert lens.tolist() == [
+        ragged_verify_len(e, FULL_Q, int(s)) for e, s in zip(ells, sched)
+    ]
 
 
 def _q_bucket_runner():
@@ -1114,3 +1197,197 @@ def test_q_bucket_preserves_prefill_and_uses_decode_rows_bonus_counts(prefill_le
     )
     assert batch.total_tokens_num == prefill_length + 4
     assert batch.scheduled_spec_decode_tokens.tolist() == [[0], [3], [6]]
+
+
+# ----------------------------------------------------------------------------
+# The search the scheduler runs over a measured, stepped table
+# ----------------------------------------------------------------------------
+
+# A step of 1..8 tokens for one request, as timed on Kimi-K3 (ms): only the
+# full verify length runs the fused path, and it takes half as long.
+_STEPPED_STEP_MS = [18.96, 20.56, 19.48, 19.79, 20.19, 21.87, 20.65, 10.12]
+
+
+def _scheduler_with_table(search: str) -> VerifyScheduler:
+    vs = _fresh_scheduler()
+    sps = [1000.0 / ms for ms in _STEPPED_STEP_MS]
+    vs.sps_table = torch.tensor([sps[0], *sps])  # indexed by token count
+    vs.sts_temperatures = None
+    vs.early_stop = search != "global"
+    return vs
+
+
+def test_global_search_reaches_the_step_that_is_fastest_at_full_length():
+    """Six tokens cost more than five, so the first-drop search stops short of
+    the eight-token step that is twice as fast as any other."""
+    conf = torch.tensor([[0.9, 0.9, 0.9, 0.9, 0.3, 0.9, 0.9]])
+    assert _scheduler_with_table("early_stop").compute_ell(conf).tolist() == [4]
+    assert _scheduler_with_table("global").compute_ell(conf).tolist() == [7]
+
+
+def test_global_search_still_truncates_when_the_table_says_so():
+    """The search maximizes the same objective; it does not just verify all."""
+    conf = torch.tensor([[0.9, 0.05, 0.5, 0.5]])
+    # Each token past the second costs a step 40% longer.
+    sps = torch.tensor([1.0, 1.0, 0.95, 0.68, 0.48, 0.34])
+    assert schedule_prefix_lengths(conf, sps, early_stop=False) == [1]
+
+
+def test_scheduler_search_is_validated():
+    from atom.config import DSparkConfig
+
+    assert DSparkConfig().scheduler_search == "global"
+    assert (
+        DSparkConfig(confidence_schedule=True, scheduler_search="early_stop")
+    ).scheduler_search == "early_stop"
+    with pytest.raises(ValueError, match="scheduler_search"):
+        DSparkConfig(scheduler_search="argmax")
+    with pytest.raises(ValueError, match="confidence_schedule"):
+        DSparkConfig(step_log="/tmp/steps.jsonl")
+    DSparkConfig(confidence_schedule=True, step_log="/tmp/steps.jsonl")
+
+
+# ----------------------------------------------------------------------------
+# The per-forward step log
+# ----------------------------------------------------------------------------
+
+
+class _TimedEvent:
+    """A timing event whose completion and clock the test sets."""
+
+    clock = 0.0
+    made: ClassVar[list] = []
+
+    def __init__(self, enable_timing=False):
+        self.timing = enable_timing
+        self.at = None
+        self.done = False
+        _TimedEvent.made.append(self)
+
+    def record(self):
+        self.at = _TimedEvent.clock
+
+    def query(self):
+        return self.done
+
+    def synchronize(self):
+        self.done = True
+
+    def elapsed_time(self, end):
+        assert self.timing and end.timing
+        assert self.done and end.done, "a step time must not wait on the GPU"
+        return end.at - self.at
+
+
+def _step_log(tmp_path, monkeypatch):
+    import json
+
+    from atom.spec_decode import dspark_step_log
+
+    monkeypatch.setattr(dspark_step_log.torch.cuda, "Event", _TimedEvent)
+    path = tmp_path / "steps.jsonl"
+    log = dspark_step_log.StepLog(str(path))
+
+    def lines():
+        log._file.flush()
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    return log, lines
+
+
+def test_step_log_reports_a_step_once_both_its_ends_completed(tmp_path, monkeypatch):
+    log, lines = _step_log(tmp_path, monkeypatch)
+    for clock in (0.0, 12.5, 30.0):
+        _TimedEvent.clock = clock
+        log.mark_forward_done()
+        # The event of the forward before this one has completed by now; this
+        # forward's own is still on the GPU.
+        for _, event in list(log._events)[:-1]:
+            event.done = True
+        log.forward_record(
+            verified=True,
+            deferred=True,
+            prefill=(0, 0),
+            req_ids=[7, 8],
+            lens=np.array([8, 3], dtype=np.int32),
+            verdict_req_ids=[7, 8],
+            bonus=np.array([2, 0], dtype=np.int32),
+            rejected=None,
+            rows=16,
+            graph=True,
+        )
+    first, second, third = lines()
+    assert (first["forward"], second["forward"], third["forward"]) == (1, 2, 3)
+    assert first["step_ms"] == [] and second["step_ms"] == []
+    # Forward 2's step is known once forward 2's event completed: at forward 3.
+    assert third["step_ms"] == [[2, 12.5]]
+    assert third["lens"] == [8, 3] and third["bonus"] == [2, 0]
+    assert third["rejected"] == [] and third["prefill"] == [0, 0]
+    assert third["rows"] == 16 and third["graph"] is True
+
+
+def test_step_log_pairs_a_draft_with_its_requests(tmp_path, monkeypatch):
+    log, lines = _step_log(tmp_path, monkeypatch)
+    vs = _scheduler_with_table("global")
+    vs.step_log = log
+    log.mark_forward_done()
+    conf = torch.tensor([[0.9, 0.9, 0.9, 0.9, 0.3, 0.9, 0.9], [0.5] * 7])
+    ell = vs.compute_ell(conf)
+    vs.set_last_ell(None)  # a propose without confidences drops what was held
+    assert vs._last_confidence is None
+    vs.compute_ell(conf)
+    # A propose whose schedule gave no ell (a step with nothing to shrink):
+    # `record_ell` logs the draft and stops before the D2H ring.
+    vs._last_ell = None
+    vs._ell_pending, vs._ell_map = [], {}
+    vs.record_ell([np.int64(41), "b"])
+    assert vs._last_confidence is None
+    log.draft([41], conf, ell)  # one request named, two rows
+    log.draft([41, "b"], conf, ell)
+    # Neither copy has landed: nothing about the drafts is written yet.
+    assert [r["kind"] for r in lines()] == ["draft_mismatch"]
+    for event in _TimedEvent.made:
+        if not event.timing:
+            event.done = True
+    log.forward_record(
+        verified=False,
+        deferred=True,
+        prefill=(0, 0),
+        req_ids=[],
+        lens=[],
+        verdict_req_ids=[],
+        bonus=None,
+        rejected=None,
+    )
+    mismatch, logged, record, _ = lines()
+    assert mismatch == {
+        "kind": "draft_mismatch",
+        "forward": 1,
+        "requests": 1,
+        "rows": 2,
+    }
+    assert logged["kind"] == "draft" and logged["ell"] is None
+    assert logged["req_ids"] == [41, "b"] and logged["confidence"][1] == [0.5] * 7
+    assert record["forward"] == 1 and record["ell"] == ell.tolist()
+
+
+def test_step_log_waits_for_a_draft_only_when_far_behind_or_closing(
+    tmp_path, monkeypatch
+):
+    from atom.spec_decode import dspark_step_log
+
+    log, lines = _step_log(tmp_path, monkeypatch)
+    monkeypatch.setattr(dspark_step_log, "_DRAFTS_IN_FLIGHT", 2)
+    for forward in range(3):
+        log.mark_forward_done()
+        log.draft([forward], torch.full((1, 7), 0.5), None)
+    # The third draft put more than two in flight: the oldest was waited for.
+    assert [r["req_ids"] for r in lines()] == [[0]]
+    log.calibration([(1, 8, 10.12), (8, 32, 30.0)])
+    log.close()
+    records = [
+        json.loads(x) for x in (tmp_path / "steps.jsonl").read_text().splitlines()
+    ]
+    assert [r["kind"] for r in records] == ["draft", "calibration", "draft", "draft"]
+    assert records[1]["unit"] == "rows"
+    assert records[1]["samples"] == [[1, 8, 10.12], [8, 32, 30.0]]

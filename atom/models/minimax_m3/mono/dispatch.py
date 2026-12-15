@@ -53,10 +53,23 @@ def _uses_dspark(atom_config) -> bool:
 
 
 def _dspark_mode_supported(atom_config) -> bool:
-    if not _uses_dspark(atom_config):
-        return True
+    return not _uses_dspark(atom_config) or (
+        getattr(atom_config, "dspark", None) is not None
+    )
+
+
+def _scheduled_verify_length(atom_config) -> int | None:
+    """Under a DSpark confidence schedule, the one query length mono serves:
+    the whole verify's, the step the fixed-length deployment runs. A step the
+    schedule cuts short takes the original path -- a ragged one is laid out by
+    request rows, which the kernels do not read, and a query bucket's has not
+    been run on them. None (no schedule) serves every length."""
     dspark = getattr(atom_config, "dspark", None)
-    return dspark is not None and not (dspark.confidence_schedule or dspark.ragged)
+    if not _uses_dspark(atom_config) or dspark is None:
+        return None
+    if not (dspark.confidence_schedule or dspark.ragged):
+        return None
+    return int(atom_config.speculative_config.num_speculative_tokens) + 1
 
 
 def _config_refusal(atom_config) -> str | None:
@@ -82,10 +95,7 @@ def _config_refusal(atom_config) -> str | None:
             atom_config.max_model_len <= MAX_CONTEXT,
             f"max_model_len {atom_config.max_model_len} > {MAX_CONTEXT}",
         ),
-        (
-            _dspark_mode_supported(atom_config),
-            "DSpark confidence schedule / ragged",
-        ),
+        (_dspark_mode_supported(atom_config), "DSpark without its config"),
     ]
     return first_refusal(checks)
 
@@ -93,9 +103,19 @@ def _config_refusal(atom_config) -> str | None:
 class MonoDecode:
     """Routes supported decode steps of one ``MiniMaxM3SparseForCausalLM``."""
 
+    #: Whether the deployment is one mono serves, as configured: fixed at
+    #: construction, where ``_mono.enabled`` also turns off for a runner that
+    #: could not be created. The attention builder lays the full verify length
+    #: out by it (`AiterAttentionMetadataBuilder._lays_rows_by_request`), so it
+    #: must not move once a graph is recorded.
+    configured = False
+    #: `_scheduled_verify_length`
+    _verify_q: int | None = None
+
     def __init__(self, causal_lm, atom_config) -> None:
         self._lm = causal_lm
         self._uses_dspark = _uses_dspark(atom_config)
+        self._verify_q = _scheduled_verify_length(atom_config)
         self._drafter = None
         # created on its first eligible step (``LazyRunner``)
         self._mono = LazyRunner(
@@ -113,6 +133,7 @@ class MonoDecode:
         if why is not None:
             logger.info("MiniMax-M3 mono decode off: %s", why)
             self._mono.enabled = False
+        self.configured = self._mono.enabled
 
     def bind_drafter(self, drafter) -> None:
         if not self._uses_dspark:
@@ -150,10 +171,18 @@ class MonoDecode:
         if sparse_md is None or sparse_md.decode is None or sparse_md.num_prefills:
             return False
         decode = sparse_md.decode
+        # Rows laid out by request, a ragged DSpark verify's: the kernels read
+        # q rows a request.
+        if getattr(decode, "cu_seqlens_q", None) is not None:
+            return False
         # q query tokens per request (speculative verify: q > 1), expanded to a
         # row per token by token_rows
         q = decode.max_query_len
         if n % q:
+            return False
+        # Under a confidence schedule only the whole verify, the step the
+        # fixed-length deployment runs here.
+        if self._verify_q is not None and q != self._verify_q:
             return False
         bt = decode.block_table
         if bt.dtype != torch.int32 or decode.seq_lens.dtype != torch.int32:

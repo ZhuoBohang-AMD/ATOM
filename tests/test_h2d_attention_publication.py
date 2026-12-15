@@ -550,7 +550,7 @@ def test_kimi_capture_has_one_publication_and_rejects_rewrite(monkeypatch, dcp, 
     runner, builder = make_runner(monkeypatch, q=q, dcp=dcp, tbo=False)
     # Reuse production MLA allocation; Kimi's pool construction is unrelated.
     builder.__class__ = KimiAiterMLAGDNMetadataBuilder
-    builder._build_gdn_capture_metadata = lambda bs: None
+    builder._build_gdn_capture_metadata = lambda bs, *layout: None
     runner.h2d_owner.begin()
     md, _ = builder.build_for_cudagraph_capture(3)
     saved = md.kv_indptr.clone()

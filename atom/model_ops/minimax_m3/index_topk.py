@@ -802,6 +802,7 @@ def _alloc_emit(
     emit,
     device,
     pages_per_block=PAGES_PER_SPARSE_BLOCK,
+    out=None,
 ):
     """Buffers for the fused page-16 emit, as (what to return, what to pass).
 
@@ -814,11 +815,24 @@ def _alloc_emit(
     wrapper whether it returns one tensor or three; the second half is always
     four valid kernel arguments, because the kernel dereferences them either
     way.
+
+    ``out`` is a caller's ``(sparse_bt, sparse_ctx)`` of exactly these shapes to
+    emit into instead: the selector writes only the rows of a request, so a
+    caller whose rows run past the last request owns what those rows hold.
     """
     if not emit:
         dummy = torch.empty(1, dtype=torch.int32, device=device)
         return None, (dummy, dummy, 0, 0)
     rows = total_q * num_idx_heads
+    if out is not None:
+        sparse_bt, sparse_ctx = out
+        assert sparse_bt.shape == (rows, topk * pages_per_block), (
+            sparse_bt.shape,
+            rows,
+        )
+        assert sparse_ctx.shape == (rows,), (sparse_ctx.shape, rows)
+        args = (sparse_bt, sparse_ctx, block_table.stride(0), sparse_bt.stride(0))
+        return (sparse_bt, sparse_ctx), args
     sparse_bt = torch.empty(
         (rows, topk * pages_per_block), dtype=torch.int32, device=device
     )
@@ -1262,6 +1276,7 @@ def _launch_select(
     block_page_stride,
     n_valid_column_per_row=None,
     pages_per_block=PAGES_PER_SPARSE_BLOCK,
+    gate_max_q=0,
 ):
     """The one selection pass, launched the same way by both phases.
 
@@ -1269,7 +1284,10 @@ def _launch_select(
     rows are ragged so it hands (query starts, keys behind each request) and
     picks its tile from the shape, decode's are dense so both index arrays
     collapse to seq_lens and the tile and warp count have to be constants.
+    ``gate_max_q`` is decode's query length for decode rows laid out by request
+    (``decode_max_q`` 0): they choose between aiter and Triton as decode does.
     """
+    gate_max_q = decode_max_q or gate_max_q
     # Bounds published and the row wide enough to pay for aiter; the selection
     # runs inside the check, which returns False on a shape aiter declines.
     # Without bounds the Triton kernel serves, holding the bound in registers --
@@ -1289,7 +1307,7 @@ def _launch_select(
         selector_rows=score.shape[0] * score.shape[1],
         compute_units=compute_units,
         num_idx_heads=score.shape[0],
-        decode_max_q=decode_max_q,
+        decode_max_q=gate_max_q,
     )
     if take_aiter and _select_with_aiter(
         score, topk_idx, n_valid_column_per_row, topk, init_blocks, local_blocks
@@ -1320,7 +1338,7 @@ def _launch_select(
         emit=emit,
         topk=topk,
         num_idx_heads=num_idx_heads,
-        decode_max_q=decode_max_q,
+        decode_max_q=gate_max_q,
         pages_per_block=pages_per_block,
     ):
         _launch_parallel_prefill_selector(
@@ -1525,6 +1543,7 @@ def _decode_index_score_tiled_kernel(
     score_ptr,  # out: [num_idx_heads, total_q, max_block]
     block_table_ptr,  # [num_reqs, max_blocks]
     seq_lens,  # [batch]
+    row_starts,  # [batch+1] each request's first row (RAGGED), else unread
     head_dim,
     sm_scale,
     chunk_blocks,  # blocks this program's chunk owns
@@ -1543,10 +1562,21 @@ def _decode_index_score_tiled_kernel(
     BLOCK_SIZE_K: tl.constexpr,  # == SPARSE_BLOCK_SIZE (128)
     BLOCK_SIZE_D: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
+    # Rows by request: request b owns rows row_starts[b] .. row_starts[b+1],
+    # at most MAX_Q of them, still ending at its full length.
+    RAGGED: tl.constexpr = False,
 ):
     pid_b = tl.program_id(0)
     pid_chunk = tl.program_id(1)
 
+    if RAGGED:
+        row_start = tl.load(row_starts + pid_b)
+        q_len = tl.load(row_starts + pid_b + 1) - row_start
+        if q_len == 0:
+            return
+    else:
+        row_start = pid_b * MAX_Q
+        q_len = MAX_Q
     seq_len = tl.load(seq_lens + pid_b)
     # The request's last query row is the one that sees the most blocks.
     num_blocks = (seq_len + BLOCK_SIZE_K - 1) // BLOCK_SIZE_K
@@ -1558,11 +1588,11 @@ def _decode_index_score_tiled_kernel(
     off_n = tl.arange(0, BLOCK_SIZE_N)
     tok = off_n // NUM_IDX_HEADS
     head = off_n - tok * NUM_IDX_HEADS
-    n_valid = off_n < NUM_IDX_HEADS * MAX_Q
+    n_valid = (off_n < NUM_IDX_HEADS * MAX_Q) & (tok < q_len)
     off_d = tl.arange(0, BLOCK_SIZE_D)
     d_mask = off_d < head_dim
     off_k = tl.arange(0, BLOCK_SIZE_K)
-    row = pid_b * MAX_Q + tok
+    row = row_start + tok
 
     # [D, N]: one column per (query row, index head) of this request.
     q = tl.load(
@@ -1573,9 +1603,9 @@ def _decode_index_score_tiled_kernel(
         mask=d_mask[:, None] & n_valid[None, :],
         other=0.0,
     )
-    # Row `tok` sits at absolute position seq_len - MAX_Q + tok, so its causal
+    # Row `tok` sits at absolute position seq_len - q_len + tok, so its causal
     # cutoff is one past that. Every column has its own.
-    causal_len = seq_len - MAX_Q + tok + 1
+    causal_len = seq_len - q_len + tok + 1
     bt_row = block_table_ptr + pid_b * stride_bt_b
     sm_scale_log2e = sm_scale * 1.4426950409
 
@@ -1626,6 +1656,8 @@ def minimax_m3_index_topk(
     n_valid_column_per_row: torch.Tensor | None = None,
     pages_per_block: int = PAGES_PER_SPARSE_BLOCK,
     index_scorer=None,
+    emit_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    decode_rows: bool = False,
 ):
     """Index block-score + top-k selection. block_size_q == 1 (per-token).
 
@@ -1659,6 +1691,12 @@ def minimax_m3_index_topk(
     selector eligible -- the row width decides whether it is actually cheaper
     (`_aiter_selector_wins`); omitted, the Triton one runs, which derives the
     same bound in registers.
+    ``emit_out`` is ``(sparse_bt, sparse_ctx)`` to emit into (`_alloc_emit`): rows
+    past ``cu_seqlens_q[-1]`` are left as the caller put them.
+    ``decode_rows`` says the rows are a decode verify's laid out by request, at most
+    ``max_query_len`` each, ending at ``seq_lens``: they are scored and selected by
+    `minimax_m3_index_topk_decode`'s kernels and launches, which keep the bf16 query
+    against an fp8 cache (prefill narrows it) and tile for a handful of rows a request.
     """
     total_q, num_idx_heads, _ = idx_q.shape
     assert (
@@ -1668,7 +1706,19 @@ def minimax_m3_index_topk(
     max_block = triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE)
     _require_packable(max_block)
 
-    if index_scorer is not None:
+    if decode_rows:
+        assert index_scorer is None, "the FP4 index scorer has no ragged decode"
+        score = _triton_decode_score(
+            idx_q,
+            index_kv_cache,
+            block_table,
+            seq_lens,
+            max_block,
+            max_query_len,
+            sm_scale,
+            row_starts=cu_seqlens_q,
+        )
+    elif index_scorer is not None:
         views, score_prefill, _ = _fp4_index_ops(index_scorer)
         k_data, k_scale = views(index_kv_cache)
         score = score_prefill(
@@ -1710,6 +1760,7 @@ def minimax_m3_index_topk(
         emit_sparse_block_table,
         idx_q.device,
         pages_per_block,
+        out=emit_out,
     )
     _launch_select(
         score,
@@ -1725,12 +1776,17 @@ def minimax_m3_index_topk(
         num_idx_heads,
         rows_per_req=max_query_len,
         decode_max_q=0,
-        block_size_k=_prefill_topk_block_size_k(max_block),
-        num_warps=PREFILL_TOPK_NUM_WARPS,
+        block_size_k=(
+            DECODE_TOPK_BLOCK_SIZE_K
+            if decode_rows
+            else _prefill_topk_block_size_k(max_block)
+        ),
+        num_warps=DECODE_TOPK_NUM_WARPS if decode_rows else PREFILL_TOPK_NUM_WARPS,
         emit=emit_sparse_block_table,
         block_page_stride=block_page_stride,
         n_valid_column_per_row=n_valid_column_per_row,
         pages_per_block=pages_per_block,
+        gate_max_q=max_query_len if decode_rows else 0,
     )
     return (topk_idx, *emit_out) if emit_out else topk_idx
 
@@ -1816,6 +1872,7 @@ def _triton_decode_score(
     max_block,
     max_query_len,
     sm_scale,
+    row_starts=None,
 ):
     total_q, num_idx_heads, head_dim = idx_q.shape
     batch = seq_lens.shape[0]
@@ -1831,6 +1888,7 @@ def _triton_decode_score(
         score,
         block_table,
         seq_lens,
+        seq_lens if row_starts is None else row_starts,
         head_dim,
         sm_scale,
         triton.cdiv(max_block, num_score_chunks),
@@ -1847,6 +1905,7 @@ def _triton_decode_score(
         NUM_IDX_HEADS=num_idx_heads,
         MAX_Q=max_query_len,
         BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
+        RAGGED=row_starts is not None,
         num_stages=DECODE_SCORE_NUM_STAGES,
     )
     return score

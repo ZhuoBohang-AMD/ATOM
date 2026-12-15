@@ -202,6 +202,7 @@ def test_the_decode_row_rule_and_the_mxfp4_split_step(
     b._get_sparse_attention_block_tables = lambda bt, sl, bs: bt
     b._n_valid_column_per_row_buffer = lambda: None
     b._has_sparse_attention, b.device, b.max_bs = True, "cpu", 16
+    b._rows_by_capacity = False
     b._dense_decode_metadata_read = True
     b.max_num_blocks_per_seq = b.block_table_cols = 4
     b.model_runner = types.SimpleNamespace(
@@ -290,6 +291,7 @@ def test_decode_skips_the_unread_dense_metadata(mod, monkeypatch, read):
     monkeypatch.setattr(base, "finish_ubatch", lambda self, *a: calls.append("ub"))
     b = object.__new__(mod.AiterAttentionMetadataBuilder)
     b.block_size, b.block_ratio, b._has_sparse_attention = 128, 1, False
+    b.model_runner = types.SimpleNamespace()
     b._dense_decode_metadata_read = read
     b.refresh_flydsl_plan = lambda *a: calls.append("plan")
     attn = types.SimpleNamespace(

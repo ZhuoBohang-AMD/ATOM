@@ -99,6 +99,22 @@ class TestSpecSection:
         stats.update_spec(num_accepted_tokens=1)
         assert stats.total_draft_tokens == 2
 
+    def test_verify_tokens_are_counted_apart_from_the_draft_width(self):
+        """`total_draft_tokens` is `mtp_k` a step whatever was verified; the
+        verify counters are what a confidence-scheduled shrink shows up in."""
+        stats = EngineStats(use_spec=True, mtp_k=7)
+        stats.update_verify(16, 2)  # two requests at the full length
+        stats.update_verify(5, 2)  # the same two, shrunk to 3 and 2 tokens
+        out = stats.spec_statistics()
+        assert (out["total_verify_tokens"], out["total_verify_requests"]) == (21, 4)
+        stats.reset_spec()
+        assert stats.spec_statistics()["total_verify_tokens"] == 0
+
+    def test_verify_tokens_are_not_counted_without_speculation(self):
+        stats = EngineStats(use_spec=False, mtp_k=0)
+        stats.update_verify(16, 2)
+        assert stats.total_verify_tokens == 0
+
     def test_acceptance_rate_zero_when_no_updates(self):
         stats = EngineStats(use_spec=True, mtp_k=3)
         assert stats.acceptance_rate == 0.0

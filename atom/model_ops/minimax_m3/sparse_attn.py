@@ -86,7 +86,20 @@ class MiniMaxM3SparseDecodeMetadata:
     seq_lens: torch.Tensor
     block_table: torch.Tensor
     # Query tokens per request: 1 == plain decode, num_spec+1 == eagle3 verify.
+    # With `cu_seqlens_q` the bound on any one request's tokens instead.
     max_query_len: int = 1
+    cu_seqlens_q: torch.Tensor | None = None
+    """Ragged rows (a DSpark verify packed by row capacity): request ``b``'s query
+    tokens are rows ``[cu_seqlens_q[b], cu_seqlens_q[b + 1])``, the rows past the
+    last request belong to none, and the index top-k runs in its ragged form. None
+    lays every request out ``max_query_len`` rows apart."""
+    prefix_lens: torch.Tensor | None = None
+    """With `cu_seqlens_q`: the keys behind each request's first query token."""
+    emit_out: tuple[torch.Tensor, torch.Tensor] | None = None
+    """With `cu_seqlens_q`: the step's ``(sparse_bt, sparse_ctx)``, as many rows as
+    the step's query rows times the index heads, every layer emitting into them. The
+    rows past the last request hold an empty selection (context 0, page 0) the
+    selector never overwrites."""
 
 
 @dataclass
@@ -209,6 +222,7 @@ def make_sparse_decode_metadata(
     n_valid_column_per_row_out: torch.Tensor | None = None,
     index_scorer: IndexScoreBuffers | None = None,
     qkv_chain: bool = True,
+    ragged: tuple[torch.Tensor, torch.Tensor, tuple] | None = None,
 ) -> MiniMaxM3SparseMetadata:
     """``index_scorer`` is the builder's FP4 (MXFP4 or NVFP4) index scorer record (None
     for any other index cache): the step's work map is built into its capacity buffer here, once, at
@@ -220,11 +234,48 @@ def make_sparse_decode_metadata(
     that batch. ``qkv_chain`` is the step's QKV chain decision
     (`MiniMaxM3SparseMetadata.qkv_chain`); a warmup pass, whose attention is skipped,
     passes False.
+
+    ``ragged`` is ``(cu_seqlens_q, prefix_lens, emit_out)`` for ragged rows
+    (`MiniMaxM3SparseDecodeMetadata.cu_seqlens_q`), ``max_query_len`` then bounding
+    one request; the FP4 index scorer has no ragged decode, so it takes none.
     """
+    batch = seq_lens.shape[0]
+    if ragged is not None:
+        assert index_scorer is None, "the FP4 index scorer has no ragged decode"
+        cu_seqlens_q, prefix_lens, emit_out = ragged
+        sparse_ctx = emit_out[1]
+        total_q = sparse_ctx.shape[0] // max(num_idx_heads, 1)
+        return MiniMaxM3SparseMetadata(
+            seq_lens=seq_lens,
+            max_seq_len=max_seq_len,
+            slot_mapping=slot_mapping,
+            num_prefills=0,
+            prefill=None,
+            decode=MiniMaxM3SparseDecodeMetadata(
+                seq_lens=seq_lens,
+                block_table=block_table,
+                max_query_len=max_query_len,
+                cu_seqlens_q=cu_seqlens_q,
+                prefix_lens=prefix_lens,
+                emit_out=emit_out,
+            ),
+            # The prefill form's bounds; rows past the last request get none,
+            # so the caller owns theirs as it does their emitted selection.
+            n_valid_column_per_row=build_n_valid_column_per_row(
+                cu_seqlens_q,
+                prefix_lens,
+                batch=batch,
+                total_q=total_q,
+                num_idx_heads=num_idx_heads,
+                decode_max_q=0,
+                out=n_valid_column_per_row_out,
+            ),
+            index_scorer=None,
+            qkv_chain=qkv_chain,
+        )
     decode = MiniMaxM3SparseDecodeMetadata(
         seq_lens=seq_lens, block_table=block_table, max_query_len=max_query_len
     )
-    batch = seq_lens.shape[0]
     step_scorer = None
     if index_scorer is not None and batch > 0:
         step_scorer = replace(

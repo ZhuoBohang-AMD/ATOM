@@ -203,6 +203,72 @@ def test_swa_draft_taps_the_running_prefix_and_loads_the_released_names():
     assert rewriter.rewrite("confidence_head.proj.bias") is None
 
 
+def test_only_a_scheduled_released_draft_reads_its_confidence_head():
+    """The speculators head is the one trained on the accept rate the verify
+    scheduler takes, and only a confidence-scheduled verify reads it."""
+    import types
+
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    reads = m._reads_confidence_head
+    swa, radixark = m.KimiK3DSparkGQASWA, m.KimiK3DSparkGQA
+    scheduled = types.SimpleNamespace(confidence_schedule=True)
+    fixed = types.SimpleNamespace(confidence_schedule=False)
+    assert reads(swa, _flat(), scheduled)
+    assert not reads(swa, _flat(), fixed)
+    assert not reads(radixark, _flat(), scheduled)
+    for off in ("enable_confidence_head", "confidence_head_with_markov"):
+        assert not reads(swa, _flat(**{off: False}), scheduled)
+
+
+def _confidence_draft(m, vocab, hidden, rank, with_head):
+    import torch
+    from torch import nn
+
+    draft = object.__new__(m.KimiK3DSparkGQASWA)
+    nn.Module.__init__(draft)
+    markov_cls = gpu_stack_import("atom.models.dspark_draft").DSparkMarkovHead
+    draft.markov_head = markov_cls(vocab, rank)
+    draft.markov_head.fused_sample = False
+    draft.lm_head = nn.Linear(hidden, vocab, bias=False)
+    draft.draft_sampling = None
+    draft.confidence_head = (
+        m.DSparkConfidenceHead(hidden, rank, bias=True) if with_head else None
+    )
+    torch.manual_seed(0)
+    for p in draft.parameters():
+        nn.init.normal_(p)
+    return draft
+
+
+def test_the_confidence_head_reads_each_positions_previous_token():
+    """c_k = sigmoid(w . [h_k ; W1[x_{k-1}]] + b) with x_{-1} the anchor (the
+    checkpoint's ``sample_from_anchor``), and the drafts are the ones the block
+    would draw without the head."""
+    import torch
+
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    bs, T, vocab, hidden, rank = 3, 4, 50, 16, 8
+    draft = _confidence_draft(m, vocab, hidden, rank, with_head=True)
+    out = torch.randn(bs * T, hidden)
+    anchors = torch.tensor([1, 7, 42])
+
+    with torch.no_grad():
+        ids, confidence = draft.head_and_sample(out, anchors, T)
+        bare = _confidence_draft(m, vocab, hidden, rank, with_head=False)
+        bare_ids, none = bare.head_and_sample(out, anchors, T)
+    assert none is None
+    assert torch.equal(ids, bare_ids)
+
+    prev = torch.cat([anchors[:, None], ids[:, :-1]], dim=1)
+    feats = torch.cat(
+        [out.view(bs, T, hidden), draft.markov_head.markov_w1(prev)], dim=-1
+    )
+    proj = draft.confidence_head.proj
+    want = torch.sigmoid(feats @ proj.weight[0] + proj.bias[0])
+    assert confidence.shape == (bs, T)
+    torch.testing.assert_close(confidence, want, rtol=1e-5, atol=1e-6)
+
+
 def test_the_swa_draft_sizes_its_ring_from_the_engine_config(monkeypatch):
     """Built by the proposer (`_build_draft_model`) from its copy of the engine
     config, whose `hf_config` is the draft's own, the draft still gets the

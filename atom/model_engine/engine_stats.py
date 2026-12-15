@@ -97,6 +97,8 @@ class EngineStats:
         "total_offload_tokens",
         "total_requests",
         "total_reusable_tokens",
+        "total_verify_requests",
+        "total_verify_tokens",
         "total_wanted_tokens",
     )
 
@@ -127,6 +129,12 @@ class EngineStats:
         self._spec_log_interval = spec_log_interval * mtp_k
         self.total_draft_tokens: int = 0
         self.distribution: dict[int, int] = {k: 0 for k in range(mtp_k + 1)}
+        # Tokens forwarded to verify drafts, and the request-steps they were
+        # forwarded for. Their ratio is the mean verify length, `mtp_k + 1`
+        # unless a confidence-scheduled verify shrank some: `total_draft_tokens`
+        # cannot tell, it counts `mtp_k` a step whatever was verified.
+        self.total_verify_tokens: int = 0
+        self.total_verify_requests: int = 0
         # Per-interval tracking
         self._spec_interval_draft_tokens: int = 0
         self._spec_interval_distribution: dict[int, int] = {
@@ -246,6 +254,13 @@ class EngineStats:
             self.log_spec()
             self._reset_spec_interval()
 
+    def update_verify(self, num_tokens: int, num_requests: int) -> None:
+        """Record what one forward spent verifying drafts."""
+        if not self.spec_enabled:
+            return
+        self.total_verify_tokens += num_tokens
+        self.total_verify_requests += num_requests
+
     @property
     def total_accepted(self) -> int:
         """Total number of accepted bonus tokens across all steps."""
@@ -269,10 +284,14 @@ class EngineStats:
             "total_accepted_tokens": self.total_accepted,
             "acceptance_rate": self.acceptance_rate,
             "distribution": dict(self.distribution),
+            "total_verify_tokens": self.total_verify_tokens,
+            "total_verify_requests": self.total_verify_requests,
         }
 
     def reset_spec(self) -> None:
         self.total_draft_tokens = 0
+        self.total_verify_tokens = 0
+        self.total_verify_requests = 0
         self.distribution = {k: 0 for k in range(self.mtp_k + 1)}
         self._reset_spec_interval()
 

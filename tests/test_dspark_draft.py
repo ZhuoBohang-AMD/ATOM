@@ -107,6 +107,135 @@ def test_minimax_m31_dspark_caps_the_rows_but_not_ctx_lens(host_staging, heads):
     assert md.dspark_ctx_rows.tolist() == [n for n in lens for _ in range(heads)]
 
 
+@pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.parametrize("greedy", [False, True])
+@pytest.mark.parametrize("bound", [False, True])
+def test_minimax_m31_dspark_takes_the_sampled_block_only_when_bound(
+    bound, greedy, sharded
+):
+    """The M3.1 draft may arm lossless sampling: the sampled block where
+    `draft_sampling` is bound and the pass is not the greedy capture; the
+    greedy block otherwise, sharded or not, as before."""
+    import torch
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        cls = load("atom.models.minimax_m3.dspark").MiniMaxM3DSpark
+    assert cls.supports_lossless_draft
+    B, T, V = 2, 3, 16
+    model = types.SimpleNamespace(
+        draft_sampling="bound" if bound else None,
+        _sharded_markov_sample=lambda: sharded,
+        _head_and_sample_q=lambda *a: "sampled",
+        _head_and_sample_sharded=lambda *a: "greedy-sharded",
+        lm_head=lambda hidden: torch.zeros(B * T, V),
+        markov_head=types.SimpleNamespace(
+            sample_next=lambda prev, logits, out: out.fill_(5)
+        ),
+        emit_confidence=False,
+    )
+    got = cls.head_and_sample(
+        model, torch.zeros(B * T, 8), torch.tensor([7, 8]), T, greedy=greedy
+    )
+    if bound and not greedy:
+        assert got == "sampled"
+    elif sharded:
+        assert got == "greedy-sharded"
+    else:
+        ids, confidence = got
+        assert ids.tolist() == [[5] * T] * B and confidence is None
+    # The greedy pass is what every caller got before the keyword existed.
+    if not bound:
+        assert type(
+            cls.head_and_sample(model, torch.zeros(B * T, 8), torch.tensor([7, 8]), T)
+        ) is type(got)
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.parametrize("emit", [False, True])
+def test_minimax_m31_dspark_sampled_block_feeds_the_confidence_head_its_w1_rows(
+    monkeypatch, emit, sharded
+):
+    """The sampled op hands back ids only; the confidence head still reads
+    W1[x_{k-1}] of the anchor and the drafts before each position, so the
+    block keeps this rank's slice of the head wherever a sampler may be handed
+    one, the confidence head on or off."""
+    import torch
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        m3_dspark = load("atom.models.minimax_m3.dspark")
+        DSparkMarkovHead = load("atom.models.dspark_draft").DSparkMarkovHead
+    cls = m3_dspark.MiniMaxM3DSpark
+    B, T, V, r, dim = 2, 3, 16, 4, 8
+    markov = DSparkMarkovHead(V, r)
+    seen = {}
+
+    def sample_block(base_logits, anchors, sampling, shard=None):
+        seen["block"] = (tuple(base_logits.shape), sampling, shard)
+        return torch.tensor([[1, 2, 3], [4, 5, 6]])
+
+    def confidence(hidden, embeds):
+        seen["hidden"], seen["embeds"] = tuple(hidden.shape), embeds
+        return torch.zeros(B, T)
+
+    monkeypatch.setattr(markov, "sample_block", sample_block)
+    group = types.SimpleNamespace(world_size=2)
+    monkeypatch.setattr(m3_dspark, "get_tp_group", lambda: group)
+    monkeypatch.setattr(
+        m3_dspark.tgemm, "mm", lambda x, w: torch.zeros(x.shape[0], w.shape[0])
+    )
+
+    class Head:
+        weight = torch.zeros(V // 2, dim)
+        vocab_start_idx = V // 2
+
+        def __call__(self, x):
+            return torch.zeros(x.shape[0], V)
+
+    model = types.SimpleNamespace(
+        lm_head=Head(),
+        markov_head=markov,
+        confidence_head=confidence,
+        emit_confidence=emit,
+        draft_sampling="bound",
+        _sharded_head=lambda: sharded,
+    )
+    ids, got = cls._head_and_sample_q(
+        model, torch.zeros(B * T, dim), torch.tensor([7, 8]), T
+    )
+    assert torch.equal(ids, torch.tensor([[1, 2, 3], [4, 5, 6]]))
+    shape, sampling, shard = seen["block"]
+    assert sampling == "bound"
+    if sharded:
+        assert shape == (B, T, V // 2)
+        assert (shard.start, shard.group) == (V // 2, group)
+    else:
+        assert shape == (B, T, V) and shard is None
+    if emit:
+        prev = torch.tensor([[7, 1, 2], [8, 4, 5]])
+        assert seen["hidden"] == (B, T, dim)
+        assert torch.equal(seen["embeds"], markov.markov_w1(prev))
+        assert got.shape == (B, T)
+    else:
+        assert got is None and "embeds" not in seen
+
+
+def test_minimax_m31_dspark_greedy_block_keeps_the_shard_off_the_confidence_head():
+    """The greedy sharded block hands no W1 rows over, so the confidence head
+    keeps it all-gathered; the sampled block's shard does not depend on it."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        cls = load("atom.models.minimax_m3.dspark").MiniMaxM3DSpark
+    for emit in (False, True):
+        for shard in (False, True):
+            model = types.SimpleNamespace(
+                emit_confidence=emit, _sharded_head=lambda shard=shard: shard
+            )
+            assert cls._sharded_markov_sample(model) is (shard and not emit)
+
+
 @pytest.mark.parametrize("tp, kv_heads", [(1, 4), (2, 2), (4, 1), (8, 1)])
 def test_minimax_m31_dspark_kv_heads_a_rank(monkeypatch, tp, kv_heads):
     """The M3.1 draft's 64 / 4 heads at TP1 build all 4 KV heads a rank, TP2 two,

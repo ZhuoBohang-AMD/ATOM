@@ -53,6 +53,7 @@ def _cpu_token_processor(monkeypatch, batch, *, previous_rows=0):
     processor = object.__new__(module.tokenIDProcessor)
     processor.runner = SimpleNamespace(
         enforce_eager=True,
+        dspark_decode_rows=None,
         attn_metadata_builder=SimpleNamespace(
             decode_spans=lambda b: (len(lens), lens, cu)
         ),
@@ -367,7 +368,9 @@ def test_separate_draft_handles_optional_confidence(scheduler_enabled, has_confi
     lengths = []
     confidence = torch.arange(15).reshape(3, 5) if has_confidence else None
     verify = SimpleNamespace(
-        compute_ell=lambda rows: rows.sum(dim=1), set_last_ell=lengths.append
+        compute_ell=lambda rows: rows.sum(dim=1),
+        set_last_ell=lengths.append,
+        full_length_wins=lambda requests, width: False,
     )
     drafter = DSparkProposer.__new__(DSparkProposer)
     drafter._fused_meta = False  # the generic block metadata path
